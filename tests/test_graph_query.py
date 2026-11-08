@@ -119,7 +119,7 @@ class TestFind:
 
     def test_more_matching_words_rank_higher(self, graph):
         ids = [m["id"] for m in graph_query.find(graph, ["helper", "c.ts"])["matches"]]
-        assert ids[0] == "c_helper"
+        assert ids.index("c_helper") < ids.index("b_helper")
 
     def test_kind_filter(self, graph):
         kinds = {m["kind"] for m in graph_query.find(graph, ["ts"], kind="function")["matches"]}
@@ -209,3 +209,27 @@ class TestRunStructure:
     def test_wrong_argument_count(self, repo_with_graph, action, args):
         with pytest.raises(UserError):
             run_structure(repo_with_graph, action, args, kind=None, limit=15, pretty=False)
+
+
+class TestFindRanksExactNamesFirst:
+    """`find asyncAction` must put the file asyncAction.ts above the interface IAsyncAction."""
+
+    @pytest.fixture
+    def named(self) -> Graph:
+        return parse_graph({
+            "nodes": [
+                _node("iface", "IAsyncAction", "src/types.ts", 0, "interface"),
+                _node("file", "asyncAction.ts", "src/asyncAction.ts", 0, "file"),
+                _node("fn", "runAsyncAction()", "src/run.ts", 0, "function"),
+            ],
+            "links": [],
+        })
+
+    def test_file_with_the_exact_name_ranks_first(self, named):
+        assert graph_query.find(named, ["asyncAction"])["matches"][0]["id"] == "file"
+
+    def test_exact_label_match_beats_a_longer_name(self, named):
+        assert graph_query.find(named, ["IAsyncAction"])["matches"][0]["id"] == "iface"
+
+    def test_partial_matches_are_still_returned(self, named):
+        assert {m["id"] for m in graph_query.find(named, ["asyncAction"])["matches"]} == {"iface", "file", "fn"}

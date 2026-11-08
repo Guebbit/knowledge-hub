@@ -137,10 +137,21 @@ def overview(graph: Graph) -> dict[str, object]:
     }
 
 
+def _stem(name: str) -> str:
+    """A name without its file extension, case-folded: `asyncAction.ts` → `asyncaction`."""
+    return PurePosixPath(name).stem.casefold()
+
+
 def _match_score(node: GraphNode, words: list[str]) -> int:
-    """How many of the words occur in the node's label, path or community name."""
+    """Relevance of a node to the words: substring hits, doubled for an exact name match.
+
+    An exact match is a word equal to the whole label or to the label minus its
+    extension. Without it, `asyncAction` ranks the interface `IAsyncAction`
+    (alphabetically first) above the file `asyncAction.ts` it was looking for.
+    """
     haystack = f"{node.label} {node.path} {node.community_name}".casefold()
-    return sum(word in haystack for word in words)
+    names = {node.label.casefold(), _stem(node.label)}
+    return sum((word in haystack) + 2 * (word in names) for word in words)
 
 
 def find(graph: Graph, words: list[str], kind: str | None = None, limit: int = 15) -> dict[str, object]:

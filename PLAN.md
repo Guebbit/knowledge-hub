@@ -237,3 +237,20 @@ Not yet checked: languages other than TypeScript, and the Python and Markdown no
 - `validate.py` implements all four checks; `llm_wiki._ENFORCED_KINDS` enforces only STRUCTURE and SYMBOL. RELATIONSHIP and EMPTY_SECTION run in `validate_page` but do not trigger a correction round: not tuned against a real model/repo overnight (no Ollama run done).
 - To check on the morning run: false positives from SYMBOL, e.g. a model backticking a language type or keyword (`Promise`, `void`) that does not occur in the file. Watch the `corrected`/`unresolved` counts in the `LLM Wiki :` summary line. If they are high on good pages, loosen `check_symbols` before enforcing more.
 - Unresolved pages are kept and warned about, per the plan's decision.
+
+### 2A real graphify check (worker, graphify 0.9.13 in `localhost/knowledge-hub_scripts`)
+
+Ran the real extractor on a small Python file and Markdown file, fed the nodes through `signature_of`:
+
+| edit (Python) | signature |
+|---|---|
+| body only, lines added (later `L` numbers shift) | same |
+| body only, return value changed | same |
+| parameter added | differs |
+| comment above a def changed | differs |
+| method renamed | differs |
+
+- Python nodes: `source_location` = `L<n>` of the `def`/`class` line, file node label = filename, `metadata` is `null` (no `kind`): the file node is excluded by the label == basename rule, as designed. No fallback was triggered; none was wrong.
+- Markdown: nodes are headings (`file_type: document`). Pages are never generated for prose (`is_prose`), so the signature path does not apply. Not a risk.
+- Known gap confirmed, as documented: a Python docstring edit (below the `def`) is **not** seen, so such an edit keeps the old page. Accepted.
+- Not checked: JS/TS beyond the earlier finding, Go, Rust, etc.
