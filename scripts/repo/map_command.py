@@ -4,8 +4,12 @@
 Opt-in, never part of `all`: it fetches third-party code and writes a 2 MB page
 nobody asked for by default. Everything it writes goes under <OUT_DIR>/map/.
 
-Flow:
-1. fetch the pinned Floorplan (repo/floorplan.py)
+Two container steps, run by the wrapper (the run step has no network):
+- `map-fetch`: fetch and verify the pinned Floorplan into the host cache
+- `map`: everything below, with the checkout read-only
+
+Flow of `map`:
+1. verify the pinned Floorplan checkout (repo/floorplan.py)
 2. Floorplan's own scan reads the repo and says which files are code
 3. we turn our module tier into architecture.json + descriptions (repo/graph_map.py)
 4. Floorplan's build writes index.html
@@ -21,18 +25,14 @@ import time
 from pathlib import Path
 
 from repo import graph_map, llm_wiki, modules, scope
-from repo.floorplan import FLOORPLAN_SHA, ensure_floorplan, run_script
+from repo.floorplan import FLOORPLAN_SHA, fetch_floorplan, pinned_scripts, run_script
 from repo.graph_data import Graph, load_model
 from repo.vault import repo_display_name
 from shared import config
 from shared.utils import UserError
 
-# Contents Floorplan itself writes to the map folder's .gitignore. Written
-# before the checkout exists so the nested .git is never seen by the outer repo.
+# Keeps the map folder out of the repo's git status.
 _MAP_GITIGNORE = "# 2brain map: regenerated on demand, never committed.\n*\n"
-
-# Folder inside the map dir holding the pinned Floorplan checkout.
-_CHECKOUT_DIRNAME = ".floorplan-src"
 
 # Scan result, relative to the map dir (the path Floorplan expects).
 _SCAN_SUBPATH = Path(".cache/scan.json")
@@ -91,6 +91,13 @@ def _host_url(repo_path: str, index: Path, repo: Path) -> tuple[str, str]:
     return str(host_index), host_index.as_uri()
 
 
+def run_map_fetch() -> int:
+    """FETCH STEP of `2brain map`: put the verified pinned Floorplan in the cache; return the exit code."""
+    checkout = fetch_floorplan(Path(config.FLOORPLAN_CACHE_DIR))
+    print(f"Map      : Floorplan {FLOORPLAN_SHA[:8]} verified in {checkout}")
+    return 0
+
+
 def run_map(repo_path: str) -> int:
     """Build `<repo>/.2brain/map/index.html`; return the exit code."""
     repo = Path(repo_path)
@@ -100,7 +107,7 @@ def run_map(repo_path: str) -> int:
     (out_dir / ".gitignore").write_text(_MAP_GITIGNORE, encoding="utf-8")
     started = time.monotonic()
 
-    scripts = ensure_floorplan(out_dir / _CHECKOUT_DIRNAME)
+    scripts = pinned_scripts(Path(config.FLOORPLAN_CACHE_DIR))
     environ = dict(os.environ)
     run_script(scripts, "scan.mjs", repo=repo, out_dir=out_dir, args=["--out", str(out_dir / _SCAN_SUBPATH)], environ=environ)
     code_files = _code_files(out_dir / _SCAN_SUBPATH)

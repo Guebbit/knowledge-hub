@@ -90,3 +90,28 @@ All of it ADHD-friendly: short lines, one idea per line, plain language, the "wh
 - `docker-compose.windows.yml` is standalone (does not merge with `docker-compose.yml`) — it is
   the CPU/Windows definition, used directly via `-f`, not as a compose override.
 - `CONTAINER_ENGINE` in `.env` picks `docker` or `podman` for the `compose` wrapper.
+
+## Third-party software
+
+Applies to any program we download and then run on a user's repo or machine (Floorplan in
+`2brain map` is the model). Other people's code is untrusted until pinned, audited, and boxed.
+
+- MUST pin one exact version: a full 40-char commit SHA (or an exact release). Never a branch,
+  tag, or range.
+- MUST verify the pin before running: `git rev-parse HEAD` equals the SHA, tree clean. Anything
+  else aborts.
+- MUST split the work in two steps, each in its own container:
+  - **fetch** — the only step with network. Runs our code only, never theirs.
+  - **run** — no network (`network_mode: none`). Runs theirs.
+- MUST give the run step least access:
+  - inputs mounted read-only
+  - one writable output dir, nothing else
+  - their own code read-only, and outside that output dir
+- MUST pass a scrubbed environment: an allow-list of names. No API keys, tokens, or `.env`.
+- MUST mount no vault, models, credentials, or other services into those containers.
+- MUST put a time limit on every run.
+- MUST read the code that will run and write the audit down (what it spawns, what it
+  writes, what it reaches) before pinning. Every pin bump needs a fresh audit.
+- MUST prove each wall with a real test, not only by reading config. Record it in the docs.
+- MUST NOT vendor it into this repo. Fetch at run time into a per-user cache.
+- Wrappers MUST be updated together: `2brain.sh`, `2brain.ps1`, both compose files.

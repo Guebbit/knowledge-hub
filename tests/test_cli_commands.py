@@ -33,14 +33,14 @@ def test_shell_wrapper_lists_the_parser_commands(cli):
     _, commands = cli._build_parser()
     listed = re.search(r'^COMMANDS="([^"]*)"', (_SCRIPTS / "2brain.sh").read_text(), re.MULTILINE)
     assert listed, "COMMANDS=... line not found in 2brain.sh"
-    assert set(listed.group(1).split()) == set(commands)
+    assert set(listed.group(1).split()) == set(commands) - cli.INTERNAL_COMMANDS
 
 
 def test_powershell_wrapper_lists_the_parser_commands(cli):
     _, commands = cli._build_parser()
     listed = re.search(r"\$commands\s*=\s*@\(([^)]*)\)", (_SCRIPTS / "2brain.ps1").read_text())
     assert listed, "$commands = @(...) not found in 2brain.ps1"
-    assert set(re.findall(r"'([^']+)'", listed.group(1))) == set(commands)
+    assert set(re.findall(r"'([^']+)'", listed.group(1))) == set(commands) - cli.INTERNAL_COMMANDS
 
 
 @pytest.mark.parametrize(

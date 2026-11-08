@@ -85,7 +85,7 @@ If you want to hook Claude Code directly, run it once per repo:
 
 That creates `CLAUDE.md` at the repo root. Claude Code automatically follows the generated context, and the file includes `@.2brain/REPO_CONTEXT.md`, so the repo context is loaded at session start. You can still rerun `2brain ~/Work/my-repo` later to refresh everything incrementally.
 
-Each layer is also callable on its own (`2brain graph`, `2brain wiki`, `2brain arch`), alongside semantic `query`, structural `structure` lookups, durable `remember`, and staleness checks. `2brain map <repo>` is an opt-in visual map (see [docs/graph-map.md](docs/graph-map.md)).
+Each layer is also callable on its own (`2brain graph`, `2brain wiki`, `2brain arch`), alongside semantic `query`, structural `structure` lookups, durable `remember`, and staleness checks. `2brain map <repo>` is an opt-in visual map built by a pinned third-party tool that runs offline in its own container (see [docs/graph-map.md](docs/graph-map.md)).
 
 **Two tiers, two audiences.** The per-file wiki is written for machines — one page per source file, read through the semantic index so your AI never has to open the file — and stays in the repo. On top of it, 2brain builds a **module tier**: one note per meaningful directory (~30 for a 430-file repo), linked to each other along the real dependency graph. That tier and the architecture pages are what get mirrored into Obsidian, so a project shows up as a couple of dozen readable, connected notes instead of hundreds of orphans. Generated notes are tagged `2brain`, so a graph filter of `-tag:2brain` shows only your own writing.
 

@@ -33,8 +33,18 @@ Source: https://github.com/haydenschmitty/floorplan (MIT), pinned to commit
 ```
 
 Opt-in: never part of `all`. No server is started; open the printed URL.
-Floorplan's checkout is cached in `.2brain/map/.floorplan-src/`; the whole
-`.2brain/map/` folder is gitignored.
+The `.2brain/map/` folder is gitignored.
+
+The wrapper runs `map` in **two containers**:
+
+| Step | Command in the container | Network | Mounts |
+|---|---|---|---|
+| 1. fetch | `repo.py map-fetch` (service `map-fetch`) | yes, the only step | per-user cache `${XDG_CACHE_HOME:-~/.cache}/2brain/floorplan` read-write (Windows: `%LOCALAPPDATA%\2brain\floorplan`) |
+| 2. run | `repo.py map <repo>` (service `map-run`) | **none** (`network_mode: none`) | repo read-only except `.2brain/map` read-write; the cache **read-only** |
+
+The pinned checkout lives in the cache, one folder per SHA, never inside the
+repo and never inside the folder Floorplan may write. Both services are bare: no
+vault, models, `.env`, credentials or API keys.
 
 ## Safety
 
@@ -42,8 +52,10 @@ Floorplan is third-party code that we execute. What is enforced, in code:
 
 | Control | Where | Verified by |
 |---|---|---|
-| Pinned full 40-char SHA; after `git fetch <sha>` + checkout, `git rev-parse HEAD` must equal the pin or nothing runs and the checkout is deleted | `repo/floorplan.py` | unit test with a faked git; real fetch run |
-| A cached checkout is reused only if HEAD is the pin and `git status` is clean; otherwise re-fetched | same | real run: appended a line to `scan.mjs`, next run re-fetched and the line was gone |
+| Pinned full 40-char SHA; after `git fetch <sha>` + checkout, `git rev-parse HEAD` must equal the pin or nothing runs and the checkout is deleted | `repo/floorplan.py` | unit tests (SHA shape, faked git); real fetch run |
+| The fetch step repairs a cache that is not at the pin or not clean; the run step never fetches and refuses to run it | `fetch_floorplan`, `pinned_scripts` | real run, see Confinement tests (tamper) |
+| **The run step has no network** | `network_mode: none` on `map-run` in both compose files | real run, see Confinement tests; text test on both compose files |
+| **The checkout is read-only in the run step, and outside the folder Floorplan may write** | cache mounted `:ro`; `FLOORPLAN_CACHE_DIR` outside the repo | real run, see Confinement tests; unit tests |
 | Nothing vendored; fetched at generate time | | `git status` of this repo is clean after runs |
 | Node runs with `--permission`: read only the repo and the checkout, write only `.2brain/map/`, `--allow-child-process` (needed for `git`) | `repo/floorplan.py` | real check in the container: write outside the allowed dir → `ERR_ACCESS_DENIED`, read of `/etc/passwd` → `ERR_ACCESS_DENIED`, write inside the allowed dir → ok |
 | Child env is an allow-list (`PATH HOME LANG LC_ALL TMPDIR`); API keys and tokens are not passed | same | unit test |
@@ -76,8 +88,41 @@ Read before pinning: `scripts/scan.mjs`, `scripts/build.mjs` and every file in
   `refresh.mjs`, `status.mjs`. The generated `index.html` and `query.mjs` were
   not audited line by line beyond the single `fetch('/')` noted below.
 
-Node's permission model does not restrict the network. The audit above is why
-that is acceptable; the fs confinement is defence in depth.
+Node's permission model does not restrict the network, so the network wall is
+the container: the run step has `network_mode: none` (proved below). The audit
+above is the second wall, and the pinned SHA is why it stays valid.
+
+Re-checked in Phase 8: the imports of `scan.mjs` and `build.mjs` are exactly the
+ones listed above (no `http`, `https`, `net`, `dgram`, `tls`, `dns`, `fetch`).
+`child_process` appears in `lib/common.mjs` (read-only `git`), `refresh.mjs` and
+`open.mjs`; the last two are not run. `fetch(` appears only in `open.mjs`.
+
+### Why `--allow-child-process` is still granted
+
+Floorplan runs read-only `git` (`ls-files`, `rev-parse`, ...) through
+`child_process`, and Node's permission model has no way to allow one program
+only. What limits it is the audit (it only ever spawns `git`), the read-only repo
+mount, the empty environment, and the lack of network. A future version that
+spawned something else would be caught by the pin, not by Node.
+
+## Confinement tests
+
+Run in Phase 8 with podman 6.1.3 / podman-compose 1.6.0, against vue-toolkit.
+Each was run inside the `map-run` service, with the mounts the wrapper gives it.
+
+| Test | Result |
+|---|---|
+| End to end: `scripts/2brain.sh map vue-toolkit` (fetch container, then run container) | 189 code files, 0 unassigned, run step 0.6 to 0.7 s, `index.html` written; vue-toolkit's `git status` unchanged |
+| Network interfaces visible in the run container (`/proc/net/dev`) | only `lo` |
+| `node -e "fetch('https://example.com')"` in the run container | `FAILED: EAI_AGAIN` (no DNS) |
+| raw TCP `connect(('1.1.1.1', 443))` from Python (no DNS involved) | `Network is unreachable` |
+| `touch` inside the checkout | `Read-only file system` |
+| `touch /target-repo/x` (repo root) | `Read-only file system` |
+| `touch /target-repo/.2brain/map/.t` | works (the one writable place) |
+| Environment names visible in the run container | `HOME LANG PATH PWD TERM HOSTNAME GPG_KEY PYTHON_*` and the two telemetry-off flags: no API keys, tokens or `.env` values |
+| Node's own wall, cache mounted **read-write** on purpose: `node --permission --allow-fs-write=<map dir>` writing into the checkout and into the cache root | both `ERR_ACCESS_DENIED`; the map dir write worked. So the mount and Node each block it on their own |
+| Tamper: appended a line to the cached `scan.mjs` on the host, then ran the run step alone | `ERROR: no verified Floorplan 70be3f40 ... run `2brain map`, which fetches it first` |
+| Tamper, then the full wrapper | fetch step re-fetched the pinned commit; the line was gone and the checkout's `git status` was clean; run step succeeded |
 
 ## Field mapping
 
@@ -163,12 +208,21 @@ real `build.mjs`:
 
 ## Not verified
 
-- Network confinement: node does not provide it. The fetch and the node steps
-  run in the same container with network access. Only the audit (no network
-  code in scan/build) stands between a future Floorplan version and the
-  network, which is why the SHA is pinned; bumping it needs a new audit.
-- A Windows or Docker (non-podman) run of the wrappers. `2brain.ps1` was edited
-  the same way but never executed.
+- Network confinement is now enforced by the container (see Confinement tests),
+  but only on podman. Whether `network_mode: none` behaves the same under Docker
+  Desktop is expected, not tried.
+- The **fetch** step still has full network and runs our own code (`git fetch` of
+  the pinned SHA, then `rev-parse`); it never runs Floorplan. Nothing blocks it
+  from reaching hosts other than GitHub.
+- Old checkouts are not cleaned up: bumping the pin leaves the previous SHA's
+  folder in the cache. A leftover `.2brain/map/.floorplan-src/` from before
+  Phase 8 is also left alone (it is gitignored and never used any more).
+- A Windows or Docker (non-podman) run of the wrappers. `2brain.ps1` and
+  `docker-compose.windows.yml` were edited the same way as the `.sh` and
+  `docker-compose.yml`, but PowerShell is not installed here, so neither was
+  executed; only the compose files' text is covered by tests. The Windows cache
+  path (`%LOCALAPPDATA%\2brain\floorplan`) and Docker Desktop's handling of
+  `:ro` file mounts are unconfirmed.
 - The generated `index.html` and `query.mjs` were not audited beyond one
   `fetch('/', {cache: 'no-store'})`; the viewer is a 178 KB script that runs in
   your browser. Only a headless screenshot of the first screen was taken:
@@ -186,7 +240,11 @@ real `build.mjs`:
   keeps doing so is up to GitHub.
 - Behaviour when the repo path contains unusual characters or when `.2brain/map`
   already exists as something that is not a map.
-- `2brain map` pre-creates an empty `.2brain/map/` on the host (the wrapper
-  needs the directory to mount it) even when the command then fails, e.g. on a
-  missing graph.
+- `2brain map` pre-creates an empty `.2brain/map/` and the cache folder on the host
+  (the wrapper needs them to mount them) even when the command then fails, e.g.
+  on a missing graph.
+- A cache folder owned by another user, or a Docker setup where the container's
+  root is not the cache's owner: `git` may refuse the checkout ("dubious
+  ownership"). The run step then fails closed with the "no verified Floorplan"
+  error.
 - Floorplan's later versions: the schema marker is `floorplan/architecture@1`.

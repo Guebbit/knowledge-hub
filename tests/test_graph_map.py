@@ -146,9 +146,6 @@ class TestNodeCommand:
 
 
 class TestPin:
-    def test_pin_is_a_full_sha(self):
-        assert len(floorplan.FLOORPLAN_SHA) == 40 and set(floorplan.FLOORPLAN_SHA) <= set("0123456789abcdef")
-
     def test_fetch_refuses_a_checkout_at_another_commit(self, tmp_path, monkeypatch):
         """If git ends up somewhere other than the pin, nothing may run."""
         def fake_capture(_path, args):

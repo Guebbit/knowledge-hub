@@ -155,16 +155,35 @@ if (-not (Test-Path -LiteralPath $repoPath -PathType Container)) {
 #   docker compose -f docker-compose.windows.yml up -d ollama
 #
 # docker compose run resolves the host path; Docker Desktop maps Windows paths itself.
-# `map` runs third-party code (Floorplan): repo read-only, only .2brain/map writable.
-# REPO_HOST_PATH lets `map` print a file:// URL that opens on the host.
-$repoMounts = @('-v', "${repoPath}:/target-repo:rw")
+# `map` runs third-party code (Floorplan), so it gets its own two-step path:
+#   1. map-fetch: the ONLY container with network. Fetches the pinned commit into a
+#      per-user cache folder, outside the repo.
+#   2. map-run:   NO network (network_mode: none). The repo is read-only except
+#      .2brain/map and the checkout is read-only, so Floorplan can neither phone
+#      home nor rewrite its own code.
+# Both services are bare: no vault, models, credentials or API keys.
+# REPO_HOST_PATH lets step 2 print a file:// URL that opens on the host.
 if ($outArgs[0] -eq 'map') {
-    New-Item -ItemType Directory -Force -Path (Join-Path $repoPath '.2brain/map') | Out-Null
-    $repoMounts = @('-v', "${repoPath}:/target-repo:ro", '-v', "$(Join-Path $repoPath '.2brain/map'):/target-repo/.2brain/map:rw")
+    $mapDir = Join-Path $repoPath '.2brain/map'
+    $cache = Join-Path $env:LOCALAPPDATA '2brain/floorplan'
+    New-Item -ItemType Directory -Force -Path $mapDir, $cache | Out-Null
+    & docker compose -f $Compose run --rm --no-deps `
+        -v "${cache}:/floorplan:rw" `
+        map-fetch `
+        python -u /scripts/repo.py map-fetch
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & docker compose -f $Compose run --rm --no-deps `
+        -v "${repoPath}:/target-repo:ro" `
+        -v "${mapDir}:/target-repo/.2brain/map:rw" `
+        -v "${cache}:/floorplan:ro" `
+        -e "REPO_HOST_PATH=${repoPath}" `
+        map-run `
+        python -u /scripts/repo.py @outArgs
+    exit $LASTEXITCODE
 }
+
 & docker compose -f $Compose run --rm --no-deps `
-    @repoMounts `
-    -e "REPO_HOST_PATH=${repoPath}" `
+    -v "${repoPath}:/target-repo:rw" `
     scripts `
     python -u /scripts/repo.py @outArgs
 

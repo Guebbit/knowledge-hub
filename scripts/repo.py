@@ -52,7 +52,7 @@ from repo.commands import LayerTargets, run_all, run_arch, run_wiki
 from repo.hook import install_hook
 from repo.injection import AI_TARGETS
 from repo.layers import STRUCTURE_ACTIONS, run_graph, run_query, run_reindex, run_remember, run_structure
-from repo.map_command import run_map
+from repo.map_command import run_map, run_map_fetch
 from repo.options import RunOptions, resolve_ai_target, resolve_mirror_vault
 from repo.presets import ARCH_PRESET_KEYS, GRAPH_PRESET_KEYS, WIKI_PRESET_KEYS, resolve_preset
 from repo.state import check
@@ -187,6 +187,11 @@ def _cmd_map(args: argparse.Namespace) -> int:
     return run_map(args.repo)
 
 
+def _cmd_map_fetch(_args: argparse.Namespace) -> int:
+    """`map-fetch`: the wrapper's network step; fetch and verify the pinned Floorplan."""
+    return run_map_fetch()
+
+
 def _cmd_remember(args: argparse.Namespace) -> int:
     """`2brain remember`: persist a memory entry and rebuild the layers."""
     target = _target_for(args.preset)
@@ -241,6 +246,7 @@ _HANDLERS: dict[str, Handler] = {
     "query": _cmd_query,
     "structure": _cmd_structure,
     "map": _cmd_map,
+    "map-fetch": _cmd_map_fetch,
     "remember": _cmd_remember,
     "wiki": _cmd_wiki,
     "arch": _cmd_arch,
@@ -359,6 +365,11 @@ def _add_memory_commands(subparsers: argparse._SubParsersAction) -> None:
     _add_ai_target(remember)
 
 
+# Commands only the wrapper scripts call. They are real parser commands but never
+# something a user types, so the wrappers' command lists leave them out.
+INTERNAL_COMMANDS = frozenset({"map-fetch"})
+
+
 def _add_map_command(subparsers: argparse._SubParsersAction) -> None:
     """The opt-in visual map command."""
     map_parser = subparsers.add_parser(
@@ -366,6 +377,8 @@ def _add_map_command(subparsers: argparse._SubParsersAction) -> None:
         help=f"Build a visual map ({config.MAP_DIR}/index.html) with Floorplan; fetches pinned third-party code, opt-in",
     )
     _add_repo_argument(map_parser)
+    # Internal: the wrapper runs this first, in the only container that has network.
+    subparsers.add_parser("map-fetch", help=argparse.SUPPRESS)
 
 
 def _add_llm_layer_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -410,8 +423,10 @@ def main() -> None:
     parser, commands = _build_parser()
     args = parser.parse_args(_with_default_command(sys.argv[1:], commands))
 
-    if not Path(args.repo).is_dir():
-        die(f"not a directory: {args.repo}")
+    # `map-fetch` has no repo; every other command does.
+    repo = getattr(args, "repo", None)
+    if repo is not None and not Path(repo).is_dir():
+        die(f"not a directory: {repo}")
 
     # Commands raise UserError for anything the user should read about; this is the one place it becomes an exit.
     try:

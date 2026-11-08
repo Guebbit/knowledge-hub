@@ -1,3 +1,11 @@
+# One image for every scripts-* service below, so `map-fetch` and `map-run` reuse
+# the image `scripts` builds instead of building their own copy.
+x-scripts-image: &scripts-image
+  build:
+    context: .
+    dockerfile: Dockerfile.scripts
+  image: localhost/knowledge-hub_scripts:latest
+
 services:
   ollama:
     image: ollama/ollama:latest
@@ -45,9 +53,7 @@ services:
 
 
   scripts:
-    build:
-      context: .
-      dockerfile: Dockerfile.scripts
+    <<: *scripts-image
     # No persistent container — invoked via: docker compose run --rm scripts python /scripts/main.py ...
     # The 2brain.sh wrapper handles this automatically.
     volumes:
@@ -103,6 +109,25 @@ services:
     depends_on:
       - ollama
 
+  # ── `2brain map` runs third-party code (Floorplan), in two steps ──────────────
+  # Both services are deliberately bare: no vault, no models, no credentials, no
+  # API keys, no Ollama. The wrapper adds the mounts each step needs with -v.
+
+  # Step 1, the only step with network: fetch and verify the pinned checkout.
+  # Wrapper mounts the per-user cache at /floorplan, read-write.
+  map-fetch:
+    <<: *scripts-image
+    volumes:
+      - ./scripts:/scripts:ro
+
+  # Step 2: scan and build. No network at all (network_mode: none), so the
+  # third-party code cannot phone home. Wrapper mounts the repo read-only (only
+  # .2brain/map writable) and the cache at /floorplan read-only.
+  map-run:
+    <<: *scripts-image
+    network_mode: none
+    volumes:
+      - ./scripts:/scripts:ro
 
 volumes:
   ollama-data:

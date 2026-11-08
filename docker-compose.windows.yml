@@ -15,6 +15,14 @@
 #   - No ~/.claude or ~/.models host mounts (claude-code preset / Whisper unused here).
 # Everything is still driven by the PRESET_* / REPO_PRESET_* vars in .env.
 
+# One image for every scripts-* service below, so `map-fetch` and `map-run` reuse
+# the image `scripts` builds instead of building their own copy.
+x-scripts-image: &scripts-image
+  build:
+    context: .
+    dockerfile: Dockerfile.scripts
+  image: knowledge-hub-scripts:latest
+
 services:
   ollama:
     image: ollama/ollama:latest
@@ -42,9 +50,7 @@ services:
       start_period: 20s
 
   scripts:
-    build:
-      context: .
-      dockerfile: Dockerfile.scripts
+    <<: *scripts-image
     # No persistent container — invoked via `docker compose run --rm scripts ...`
     # (the 2brain.ps1 wrapper does this and mounts the target repo at /target-repo).
     volumes:
@@ -64,6 +70,25 @@ services:
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-local}
     depends_on:
       - ollama
+
+  # `2brain map` runs third-party code (Floorplan), in two steps. Both services are
+  # deliberately bare: no vault, no .env, no credentials, no Ollama. The 2brain.ps1
+  # wrapper adds the mounts each step needs with -v.
+
+  # Step 1, the only step with network: fetch and verify the pinned checkout.
+  # Wrapper mounts the per-user cache at /floorplan, read-write.
+  map-fetch:
+    <<: *scripts-image
+    volumes:
+      - ./scripts:/scripts:ro
+
+  # Step 2: scan and build. No network at all (network_mode: none). Wrapper mounts
+  # the repo read-only (only .2brain/map writable) and the cache read-only.
+  map-run:
+    <<: *scripts-image
+    network_mode: none
+    volumes:
+      - ./scripts:/scripts:ro
 
 volumes:
   ollama-models:

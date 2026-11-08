@@ -216,18 +216,31 @@ fi
 
 RESOLVED_ARGS=("${ARGS[@]/__REPO_PATH__//target-repo}")
 
-# `map` runs third-party code (Floorplan), so the repo is mounted READ-ONLY and
-# only its .2brain/map folder is writable. Every other command writes into the
-# repo, so it gets the plain read-write mount.
-declare -a REPO_MOUNTS=(-v "${REPO_PATH}:/target-repo:rw")
+# `map` runs third-party code (Floorplan), so it gets its own two-step path:
+#   1. map-fetch: the ONLY container with network. Fetches the pinned commit into
+#      a per-user host cache, outside the repo.
+#   2. map-run:   NO network (network_mode: none in docker-compose.yml). The repo
+#      is read-only except .2brain/map, and the checkout is read-only, so
+#      Floorplan can neither phone home nor rewrite its own code.
+# Both services are bare: no vault, models, credentials or API keys.
+# REPO_HOST_PATH lets step 2 print a file:// URL that opens on the host.
 if [[ "$SUBCOMMAND" == "map" ]]; then
-    mkdir -p "${REPO_PATH}/.2brain/map"
-    REPO_MOUNTS=(-v "${REPO_PATH}:/target-repo:ro" -v "${REPO_PATH}/.2brain/map:/target-repo/.2brain/map:rw")
+    FLOORPLAN_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/2brain/floorplan"
+    mkdir -p "$FLOORPLAN_CACHE" "${REPO_PATH}/.2brain/map"
+    "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm --no-deps \
+        -v "${FLOORPLAN_CACHE}:/floorplan:rw" \
+        map-fetch \
+        python -u /scripts/repo.py map-fetch
+    exec "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm --no-deps \
+        -v "${REPO_PATH}:/target-repo:ro" \
+        -v "${REPO_PATH}/.2brain/map:/target-repo/.2brain/map:rw" \
+        -v "${FLOORPLAN_CACHE}:/floorplan:ro" \
+        -e "REPO_HOST_PATH=${REPO_PATH}" \
+        map-run \
+        python -u /scripts/repo.py "${RESOLVED_ARGS[@]}"
 fi
 
-# REPO_HOST_PATH: where the repo lives on the host, so `map` can print a file:// URL that opens there.
 "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm \
-    "${REPO_MOUNTS[@]}" \
-    -e "REPO_HOST_PATH=${REPO_PATH}" \
+    -v "${REPO_PATH}:/target-repo:rw" \
     scripts \
     python -u /scripts/repo.py "${RESOLVED_ARGS[@]}"

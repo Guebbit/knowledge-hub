@@ -6,12 +6,15 @@ This is third-party code that we execute, so every step is defensive:
 - PINNED: one full 40-char commit SHA. A commit id is content-addressed, so
   checking `git rev-parse HEAD` against the pin proves the code is the code we
   audited (docs/graph-map.md). Anything else aborts before node runs.
-- NOT VENDORED: fetched at generate time into a cache dir; nothing is copied
-  into this repo.
+- NOT VENDORED: fetched at generate time into a per-user cache dir; nothing is
+  copied into this repo.
+- TWO STEPS: `fetch_floorplan` is the only step that needs the network and the
+  only one that may write the checkout. `pinned_scripts` (the run step) only
+  verifies it. The wrapper runs them in separate containers: the run container
+  has no network and mounts the checkout read-only.
 - CONFINED: node runs with its permission model on. It may read the repo and
-  the checkout, write only the map output dir, and nothing else on disk.
-  Network access is not restricted by node, but the audited scripts import no
-  network module.
+  the checkout, write only the map output dir, and nothing else on disk. That
+  dir is NOT the checkout, so Floorplan cannot rewrite its own code.
 - SCRUBBED ENV: no API keys or tokens reach the child process.
 
 Which scripts run: scan.mjs and build.mjs. Both are plain Node, need no AI.
@@ -80,11 +83,36 @@ def _fetch_pinned(checkout: Path) -> None:
         raise UserError(f"Floorplan checkout is {head}, expected the pinned {FLOORPLAN_SHA}; refusing to run it")
 
 
-def ensure_floorplan(checkout: Path) -> Path:
-    """The scripts directory of a verified, pinned Floorplan checkout, fetching it if needed."""
+def checkout_dir(cache_root: Path) -> Path:
+    """Where the pinned commit lives under `cache_root`: one folder per SHA, so a bump never reuses old code."""
+    return cache_root / FLOORPLAN_SHA
+
+
+def fetch_floorplan(cache_root: Path) -> Path:
+    """FETCH STEP (network, writes the cache): make sure the pinned checkout exists and is clean.
+
+    Returns the checkout. A checkout at another commit or with local changes is
+    thrown away and fetched again, so a tampered cache never survives a fetch.
+    """
+    checkout = checkout_dir(cache_root)
     if not _checkout_is_pinned(checkout):
         print(f"Map      : fetching Floorplan {FLOORPLAN_SHA[:8]} (pinned)")
         _fetch_pinned(checkout)
+    return checkout
+
+
+def pinned_scripts(cache_root: Path) -> Path:
+    """RUN STEP (no network, read-only cache): the scripts directory of the verified checkout.
+
+    Never fetches. A missing or modified checkout is an error, because this
+    step may not repair it and must not run unverified code.
+    """
+    checkout = checkout_dir(cache_root)
+    if not _checkout_is_pinned(checkout):
+        raise UserError(
+            f"no verified Floorplan {FLOORPLAN_SHA[:8]} in {cache_root}; "
+            "run `2brain map`, which fetches it first"
+        )
     return checkout / _SCRIPTS_SUBPATH
 
 
