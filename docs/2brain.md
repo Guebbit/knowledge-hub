@@ -423,7 +423,7 @@ Per-file wiki pages are **not** mirrored: they stay in `<repo>/.2brain/llm-wiki/
 | Layer | Cached in | Re-runs when |
 |---|---|---|
 | Graph | `.2brain/graphify-out/manifest.json` | a file changed (delegated to `graphify update`) |
-| LLM Wiki | each page's own `sha256:` frontmatter field | the source file's SHA-256 changed, or the page is missing (no page, no hash) |
+| LLM Wiki | each page's own `sha256:` frontmatter field | the source file's SHA-256 changed **and** its signature (declarations + doc comments, `repo/signature.py`) changed, or the page is missing or has no `signature:`. A body-only edit keeps the page; a moved file carries it |
 | Modules | `.2brain/modules/.modules-cache.json` | any per-file page inside the module changed, or its file set moved |
 | Arch | `.codeboarding/analysis.json` | every arch run (incremental if the baseline exists, full otherwise) |
 | Execution / Memory / Index / Context / Injection | *(not cached)* | always — they are free |

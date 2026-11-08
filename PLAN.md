@@ -224,3 +224,10 @@ Decision encoded above: signature = sorted labels + the stripped text of the dec
 Accepting those gaps is a judgement call. If wiki summaries often quote parameters or doc text, the alternative is to include the doc-comment block above each declaration line too. Cheap to add: walk upward from the declaration line while lines start with `*`, `/**` or `//`. Test on a real file before choosing.
 
 Not yet checked: languages other than TypeScript, and the Python and Markdown nodes (`file_type` `concept` and `document` exist in the graph, with `_origin` absent). For those, fall back to content hash.
+
+### 2A graphify commit gate (verified by worker)
+
+- `graph.json` carries top-level `built_at_commit` (HEAD at build time). Graphify parses the **working tree**, not HEAD, so a dirty file is read as-is and the commit alone does not prove the lines match.
+- `source_location` is a string like `"L42"`. File-level nodes have `metadata.kind == "file"` and label = filename; they are excluded.
+- Gate implemented in `llm_wiki.trusted_declarations`: commit == HEAD and file not in `git status --porcelain -z`. Extra tripwire in `signature.py`: if the line at a node's location does not contain the label's identifier, the whole file falls back to the content hash.
+- Not verified on a real graphify run in this session (container not started): non-TypeScript languages fall back via the tripwire when labels do not appear on the declaration line.

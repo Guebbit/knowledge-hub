@@ -7,7 +7,10 @@ top-level overview, written to <repo>/<OUT_DIR>/llm-wiki/.
 Incrementality is the core design:
 - only changed files (git diff vs the .2brain-state.json baseline) are candidates
 - the changed set is expanded to graph neighbors up to 2 hops
-- a per-file content-hash cache skips pages whose source did not change
+- a page whose source hash is unchanged is skipped
+- a page whose source changed but whose signature (repo/signature.py) did not is
+  kept: a body-only edit costs no LLM call
+- a page whose source moved is carried to its new path, not regenerated
 
 Pages mirror the source tree with `.md` appended (src/auth/login.ts →
 llm-wiki/src/auth/login.ts.md), so the page path for a file is derivable
@@ -25,10 +28,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
+from repo import git
 from repo.scope import Scope
+from repo.signature import Declaration, signature_of
 from repo.vault import repo_display_name
 from shared import config
 from shared.config import GENERATED_DIR_PREFIXES
@@ -42,7 +49,7 @@ _FRONTMATTER_FENCE = "---"
 # Only these keys are written, and only these are trusted when read back. A page
 # is regenerated from its source, never hand-edited, so an unknown key means a
 # stale page from an older version rather than something to preserve.
-_FRONTMATTER_KEYS = ("source", "sha256", "generated_at", "model")
+_FRONTMATTER_KEYS = ("source", "sha256", "signature", "generated_at", "model")
 # graph.json is graphify's own output, so it lives in the nested graphify dir.
 _GRAPH_JSON_SUBPATH = Path(config.GRAPH_JSON)
 
@@ -118,8 +125,8 @@ def split_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Split a page into (frontmatter fields, body). Missing header → ({}, text).
 
     A hand-rolled `key: value` reader rather than a YAML parse, for two reasons.
-    It keeps this tier dependency-free, and the values are ours: four known keys
-    holding a path, a hex digest, an ISO timestamp and a `provider:model` string.
+    It keeps this tier dependency-free, and the values are ours: five known keys
+    holding a path, hex digests, an ISO timestamp and a `provider:model` string.
     That last one is why the split is on the *first* colon only — `ollama:qwen3:8b`
     is a legal value and a naive split would truncate it.
 
@@ -250,6 +257,98 @@ def _read_nodes(raw_nodes: object) -> tuple[set[str], dict[str, str]]:
         if node_id:
             path_by_id[node_id] = path
     return files, path_by_id
+
+
+# graphify writes `source_location` as "L42" (sometimes a range like "L42-L60").
+_LOCATION_LINE = re.compile(r"\d+")
+
+
+def _declaration_of(node: object) -> tuple[str, Declaration] | None:
+    """(file path, declaration) for a definition node, or None for anything else.
+
+    The file-level node (label = the filename, kind `file`) is the file itself,
+    not something declared in it, so it is skipped. Nodes without a readable
+    line are skipped too: a declaration that cannot be located cannot be hashed.
+    """
+    if not isinstance(node, dict):
+        return None
+    path, label = _node_path(node), node.get("label")
+    location = node.get("source_location")
+    if not path or not isinstance(label, str) or not isinstance(location, str):
+        return None
+    path = path.lstrip("./")
+    metadata = node.get("metadata")
+    is_file_node = isinstance(metadata, dict) and metadata.get("kind") == "file"
+    line = _LOCATION_LINE.search(location)
+    if is_file_node or label == Path(path).name or not line:
+        return None
+    return path, Declaration(label=label, line=int(line.group(0)))
+
+
+@dataclass(frozen=True)
+class GraphDeclarations:
+    """What graph.json says is declared in each file, and the commit it was built at."""
+
+    built_at_commit: str
+    by_file: dict[str, list[Declaration]]
+
+
+def load_declarations(repo_path: str) -> GraphDeclarations:
+    """Per-file declarations from graph.json; empty when the graph is missing or unreadable.
+
+    Shares `_read_graph_data` and `_node_path` with `load_graph`, so both read
+    the same file the same way.
+    """
+    data = _read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
+    if data is None:
+        return GraphDeclarations("", {})
+    by_file: dict[str, list[Declaration]] = {}
+    raw_nodes = data.get("nodes")
+    for node in raw_nodes if isinstance(raw_nodes, list) else []:
+        found = _declaration_of(node)
+        if found:
+            by_file.setdefault(found[0], []).append(found[1])
+    commit = data.get("built_at_commit")
+    return GraphDeclarations(commit if isinstance(commit, str) else "", by_file)
+
+
+def _dirty_files(repo_path: str) -> set[str] | None:
+    """Repo-relative paths with uncommitted changes, or None when git cannot say.
+
+    `status --porcelain -z`: stable machine format, NUL-separated and never
+    quoted, so odd filenames survive. A rename or copy entry is followed by an
+    extra entry holding the old path.
+    https://git-scm.com/docs/git-status#_porcelain_format_version_1
+    """
+    result = git.capture(repo_path, ["status", "--porcelain", "-z"])
+    if result.returncode != 0:
+        return None
+    dirty: set[str] = set()
+    entries = iter(result.stdout.split("\0"))
+    for entry in entries:
+        if len(entry) < 4:
+            continue
+        dirty.add(entry[3:])
+        if entry[0] in "RC":
+            dirty.add(next(entries, ""))
+    return dirty
+
+
+def trusted_declarations(repo_path: str) -> dict[str, list[Declaration]]:
+    """Declarations that still describe the file on disk; {} when the graph may be stale.
+
+    Graphify reads the working tree and stamps the HEAD commit it ran at. Its
+    line numbers are only right while HEAD has not moved and the file is clean.
+    Otherwise they point at the wrong lines and a signature built from them is
+    garbage, so nothing is trusted and callers fall back to the content hash.
+    """
+    graph = load_declarations(repo_path)
+    if not graph.built_at_commit or graph.built_at_commit != git.resolve_head(repo_path):
+        return {}
+    dirty = _dirty_files(repo_path)
+    if dirty is None:
+        return {}
+    return {path: found for path, found in graph.by_file.items() if path not in dirty}
 
 
 def _build_adjacency(raw_edges: object, path_by_id: dict[str, str]) -> dict[str, set[str]]:
@@ -404,22 +503,77 @@ def _prune_stale_pages(repo_path: str, valid_pages: set[str]) -> list[str]:
     return sorted(removed)
 
 
-def _page_is_fresh(repo_path: str, rel_path: str, content_hash: str) -> bool:
-    """A page is fresh when the source hash in its own frontmatter still matches.
+class PageState(Enum):
+    """How an existing page relates to the source it documents."""
 
-    This used to consult a sidecar .llm-wiki-cache.json holding the same hashes.
-    The sidecar could disagree with the pages it described — delete a page and the
-    cache still called it fresh, so the check needed a second existence test to
-    compensate. Reading the hash from the page removes the disagreement by
-    construction: no page, no hash, no freshness. It also makes an interrupted run
-    self-describing, since each page records its own state as it is written rather
-    than relying on a separate file being flushed in step.
+    FRESH = "fresh"
+    BODY_ONLY = "body-only"
+    RENAMED = "renamed"
+    STALE = "stale"
+    MISSING = "missing"
 
-    Cost is one small read per candidate instead of one JSON parse per run. That
-    only bites on a full rebuild, which is about to make an LLM call per file
-    anyway.
+
+def classify_page(stored: dict[str, str], content_hash: str, signature: str) -> PageState:
+    """Compare a page's own frontmatter with the source's current fingerprints.
+
+    State lives in the page, not in a sidecar cache: no page, no hash, no
+    freshness. A page without a `signature` key predates this scheme and is
+    STALE. Generated output is disposable, so there is no migration.
     """
-    return page_frontmatter(llm_wiki_dir(repo_path) / page_path_for(rel_path)).get("sha256") == content_hash
+    if not stored:
+        return PageState.MISSING
+    if "signature" not in stored:
+        return PageState.STALE
+    if stored.get("sha256") == content_hash:
+        return PageState.FRESH
+    if stored["signature"] == signature:
+        return PageState.BODY_ONLY
+    return PageState.STALE
+
+
+@dataclass(frozen=True)
+class PagePlan:
+    """What to do about one target file's page, and the fingerprints to stamp on it."""
+
+    rel_path: str
+    content_hash: str
+    signature: str
+    state: PageState
+    # Source path the page is carried over from; set only when state is RENAMED.
+    renamed_from: str | None = None
+
+    @property
+    def needs_llm(self) -> bool:
+        """True when only a fresh LLM call can bring this page up to date."""
+        return self.state in (PageState.STALE, PageState.MISSING)
+
+
+@dataclass(frozen=True)
+class PageCounts:
+    """How many pages ended in each state; printed as the end-of-run summary."""
+
+    fresh: int = 0
+    body_only: int = 0
+    renamed: int = 0
+    regenerated: int = 0
+
+    def render(self) -> str:
+        """The one-line summary."""
+        return (
+            f"{self.fresh} fresh, {self.body_only} body-only (skipped), "
+            f"{self.renamed} renamed, {self.regenerated} regenerated"
+        )
+
+
+def count_states(plan: list[PagePlan]) -> PageCounts:
+    """Tally a plan by outcome."""
+    states = [p.state for p in plan]
+    return PageCounts(
+        fresh=states.count(PageState.FRESH),
+        body_only=states.count(PageState.BODY_ONLY),
+        renamed=states.count(PageState.RENAMED),
+        regenerated=sum(p.needs_llm for p in plan),
+    )
 
 
 @dataclass(frozen=True)
@@ -438,6 +592,7 @@ class WikiSummary:
     planned: list[str] = field(default_factory=list)
     written: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+    counts: PageCounts = field(default_factory=PageCounts)
 
 
 def _documentable_candidates(repo: Path, graph_files: set[str], scope: Scope | None) -> list[str]:
@@ -467,42 +622,138 @@ def _select_targets(
     return expand_neighbors(seeds, adjacency) & set(page_candidates)
 
 
-def _plan_pages(repo: Path, targets: set[str], force_all: bool) -> list[tuple[str, str]]:
-    """(rel_path, content_hash) for each target whose page is missing or stale."""
-    plan: list[tuple[str, str]] = []
+def _pages_by_hash(out_dir: Path) -> dict[str, str]:
+    """Source hash → source path, for every page already on disk."""
+    found: dict[str, str] = {}
+    for page in out_dir.rglob("*.md"):
+        fields = page_frontmatter(page)
+        if fields.get("sha256") and fields.get("source"):
+            found[fields["sha256"]] = fields["source"]
+    return found
+
+
+def _rename_origin(
+    content_hash: str, by_hash: dict[str, str], live: set[str], claimed: set[str]
+) -> str | None:
+    """The old source path whose page this file's content now owns, if any.
+
+    A hash match counts as a move only when the old path is gone from the
+    documented set. Otherwise it is a copy, and the original keeps its page.
+    Each old page can be carried once.
+    """
+    origin = by_hash.get(content_hash)
+    if origin is None or origin in live or origin in claimed:
+        return None
+    return origin
+
+
+def _plan_one(
+    repo: Path,
+    out_dir: Path,
+    rel_path: str,
+    declarations: dict[str, list[Declaration]],
+    force_all: bool,
+) -> PagePlan:
+    """The page state for one file, before any rename lookup."""
+    raw = (repo / rel_path).read_bytes()
+    text = raw.decode("utf-8", errors="replace")
+    signature = signature_of(text, declarations.get(rel_path, []))
+    content_hash = _hash_bytes(raw)
+    if force_all:
+        return PagePlan(rel_path, content_hash, signature, PageState.STALE)
+    stored = page_frontmatter(out_dir / page_path_for(rel_path))
+    return PagePlan(rel_path, content_hash, signature, classify_page(stored, content_hash, signature))
+
+
+def _plan_pages(
+    repo: Path,
+    targets: set[str],
+    live: set[str],
+    declarations: dict[str, list[Declaration]],
+    force_all: bool,
+) -> list[PagePlan]:
+    """A PagePlan for each target, with moved files recognised as renames.
+
+    `live` is every file that still has a page, so a hash match against one of
+    them is a copy and never a rename.
+    """
+    out_dir = llm_wiki_dir(str(repo))
+    by_hash = {} if force_all else _pages_by_hash(out_dir)
+    claimed: set[str] = set()
+    plan: list[PagePlan] = []
     for rel_path in sorted(targets):
-        content_hash = _hash_bytes((repo / rel_path).read_bytes())
-        if not force_all and _page_is_fresh(str(repo), rel_path, content_hash):
-            continue
-        plan.append((rel_path, content_hash))
+        item = _plan_one(repo, out_dir, rel_path, declarations, force_all)
+        origin = _rename_origin(item.content_hash, by_hash, live, claimed) if item.state is PageState.MISSING else None
+        if origin is not None:
+            claimed.add(origin)
+            item = PagePlan(item.rel_path, item.content_hash, item.signature, PageState.RENAMED, origin)
+        plan.append(item)
     return plan
+
+
+def _stamp(page: Path, updates: dict[str, str], retitle: tuple[str, str] | None = None) -> None:
+    """Rewrite a page's frontmatter in place; optionally swap its `# old` title for `# new`."""
+    fields, body = split_frontmatter(page.read_text(encoding="utf-8", errors="replace"))
+    fields.update(updates)
+    if retitle and body.startswith(f"# {retitle[0]}"):
+        body = f"# {retitle[1]}" + body[len(retitle[0]) + 2 :]
+    page.write_text(render_frontmatter(fields) + body, encoding="utf-8")
+
+
+def _carry_page(out_dir: Path, item: PagePlan) -> str:
+    """Move a renamed file's page to its new path and re-stamp it; return the new page path."""
+    old = out_dir / page_path_for(item.renamed_from or "")
+    new_rel = page_path_for(item.rel_path)
+    new = out_dir / new_rel
+    new.parent.mkdir(parents=True, exist_ok=True)
+    old.replace(new)
+    updates = {"source": item.rel_path, "sha256": item.content_hash, "signature": item.signature}
+    _stamp(new, updates, retitle=(item.renamed_from or "", item.rel_path))
+    return new_rel
+
+
+def _apply_cheap_states(out_dir: Path, plan: list[PagePlan]) -> list[str]:
+    """Settle every page that needs no LLM; return the page paths that were moved.
+
+    BODY_ONLY keeps its page and only bumps the stored hash, so the next run
+    reads it as FRESH. RENAMED carries the page to the new path.
+    """
+    moved: list[str] = []
+    for item in plan:
+        if item.state is PageState.BODY_ONLY:
+            _stamp(out_dir / page_path_for(item.rel_path), {"sha256": item.content_hash})
+        elif item.state is PageState.RENAMED:
+            moved.append(_carry_page(out_dir, item))
+    return moved
 
 
 def _write_pages(
     repo: Path,
     out_dir: Path,
-    plan: list[tuple[str, str]],
+    plan: list[PagePlan],
     adjacency: dict[str, set[str]],
     target: LlmTarget,
 ) -> tuple[list[str], LlmTarget]:
-    """Generate and write each planned page; return the page paths and the last target used.
+    """Generate and write each page that needs the LLM; return the page paths and the last target used.
 
     Each page is written with its own provenance the moment its LLM call returns,
     so a run interrupted at page 300 of 430 keeps all 300 with nothing else
     needing to be flushed in step to prove it.
     """
+    pending = [item for item in plan if item.needs_llm]
     written: list[str] = []
-    progress = Progress(len(plan), "LLM Wiki")
-    for rel_path, content_hash in plan:
-        body, target = _generate_page(repo, rel_path, adjacency.get(rel_path, set()), target)
-        page_rel = page_path_for(rel_path)
+    progress = Progress(len(pending), "LLM Wiki")
+    for item in pending:
+        body, target = _generate_page(repo, item.rel_path, adjacency.get(item.rel_path, set()), target)
+        page_rel = page_path_for(item.rel_path)
         page_file = out_dir / page_rel
         page_file.parent.mkdir(parents=True, exist_ok=True)
         page_file.write_text(
             render_frontmatter(
                 {
-                    "source": rel_path,
-                    "sha256": content_hash,
+                    "source": item.rel_path,
+                    "sha256": item.content_hash,
+                    "signature": item.signature,
                     "generated_at": now_iso(),
                     "model": _model_label(target),
                 }
@@ -511,7 +762,7 @@ def _write_pages(
             encoding="utf-8",
         )
         written.append(page_rel)
-        progress.step(rel_path)
+        progress.step(item.rel_path)
     return written, target
 
 
@@ -532,11 +783,12 @@ def _write_overview(
     return target
 
 
-def _report_dry_run(plan: list[tuple[str, str]]) -> None:
+def _report_dry_run(plan: list[PagePlan]) -> None:
     """Print which pages a real run would regenerate."""
-    for rel_path, _ in plan:
-        print(f"LLM Wiki : would regenerate {page_path_for(rel_path)}  ({rel_path})")
-    if not plan:
+    pending = [item for item in plan if item.needs_llm]
+    for item in pending:
+        print(f"LLM Wiki : would regenerate {page_path_for(item.rel_path)}  ({item.rel_path})")
+    if not pending:
         print("LLM Wiki : nothing to regenerate (all pages fresh)")
 
 
@@ -568,7 +820,8 @@ def generate(
     # become a page, so they are subtracted here rather than above.
     page_candidates = [f for f in candidates if not is_prose(f)]
     targets = _select_targets(candidates, page_candidates, adjacency, changed_files, force_all)
-    plan = _plan_pages(repo, targets, force_all)
+    plan = _plan_pages(repo, targets, set(page_candidates), trusted_declarations(repo_path), force_all)
+    counts = count_states(plan)
 
     # Built from page_candidates, so a file that used to get a page and no longer
     # does (prose, or newly emptied) has its stale page pruned below.
@@ -582,13 +835,16 @@ def generate(
             candidates=candidates,
             adjacency=adjacency,
             target=target,
-            planned=[rel for rel, _ in plan],
+            planned=[item.rel_path for item in plan if item.needs_llm],
+            counts=counts,
         )
 
     out_dir = llm_wiki_dir(repo_path)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    moved = _apply_cheap_states(out_dir, plan)
     written, target = _write_pages(repo, out_dir, plan, adjacency, target)
+    written = moved + written
 
     removed = _prune_stale_pages(repo_path, valid_pages)
     for name in removed:
@@ -599,6 +855,7 @@ def generate(
         target = _write_overview(overview_path, candidates, adjacency, target)
     if not written and not removed:
         print("LLM Wiki : nothing to regenerate (all pages fresh)")
+    print(f"LLM Wiki : {counts.render()}")
 
     return WikiSummary(
         dry_run=False,
@@ -608,6 +865,7 @@ def generate(
         target=target,
         written=written,
         removed=removed,
+        counts=counts,
     )
 
 

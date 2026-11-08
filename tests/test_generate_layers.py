@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from repo import llm_wiki, modules
+from repo.signature import Declaration
 from shared import config
 from shared.providers import LlmTarget
 
@@ -53,6 +54,99 @@ def wiki_repo(tmp_path):
 def _generate(repo: Path, fake: FakeLlm, monkeypatch, **kwargs):
     monkeypatch.setattr(llm_wiki, "call_llm", fake)
     return llm_wiki.generate(str(repo), _TARGET, **kwargs)
+
+
+_FUNC_SRC = "export function go(a: number) {\n  return a\n}\n"
+
+
+def _trust_declarations(monkeypatch, by_file) -> None:
+    """Pretend the graph is current and clean, as it is right after `2brain graph`."""
+    monkeypatch.setattr(llm_wiki, "trusted_declarations", lambda _repo: by_file)
+
+
+class TestSignatureSkipsBodyEdits:
+    """Editing only a function body must cost zero LLM calls; changing a
+    definition must cost exactly one, for that file."""
+
+    @pytest.fixture
+    def trusted_repo(self, wiki_repo, monkeypatch):
+        (wiki_repo / "a.ts").write_text(_FUNC_SRC)
+        _trust_declarations(monkeypatch, {"a.ts": [Declaration("go()", 1)]})
+        _generate(wiki_repo, FakeLlm(), monkeypatch, changed_files=None)
+        return wiki_repo
+
+    def test_body_only_edit_makes_no_llm_call(self, trusted_repo, monkeypatch):
+        (trusted_repo / "a.ts").write_text(_FUNC_SRC.replace("return a", "return a + 1"))
+        fake = FakeLlm()
+        summary = _generate(trusted_repo, fake, monkeypatch, changed_files={"a.ts"})
+
+        assert fake.prompts == []
+        assert summary.counts.body_only == 1
+
+    def test_body_only_edit_bumps_the_stored_hash(self, trusted_repo, monkeypatch):
+        (trusted_repo / "a.ts").write_text(_FUNC_SRC.replace("return a", "return a + 1"))
+        _generate(trusted_repo, FakeLlm(), monkeypatch, changed_files={"a.ts"})
+        fake = FakeLlm()
+        summary = _generate(trusted_repo, fake, monkeypatch, changed_files={"a.ts"})
+
+        assert fake.prompts == []
+        assert summary.counts.fresh >= 1 and summary.counts.body_only == 0
+
+    def test_signature_edit_regenerates_exactly_that_file(self, trusted_repo, monkeypatch):
+        (trusted_repo / "a.ts").write_text(_FUNC_SRC.replace("a: number", "a: string"))
+        fake = FakeLlm()
+        summary = _generate(trusted_repo, fake, monkeypatch, changed_files={"a.ts"})
+
+        assert summary.written == ["a.ts.md"]
+        assert len(fake.prompts) == 2  # the page + the overview
+
+    def test_untrusted_graph_falls_back_to_content_hash(self, trusted_repo, monkeypatch):
+        _trust_declarations(monkeypatch, {})
+        (trusted_repo / "a.ts").write_text(_FUNC_SRC.replace("return a", "return a + 1"))
+        summary = _generate(trusted_repo, FakeLlm(), monkeypatch, changed_files={"a.ts"})
+
+        assert summary.written == ["a.ts.md"]
+        assert summary.counts.body_only == 0
+
+    def test_summary_line_is_printed(self, trusted_repo, monkeypatch, capsys):
+        _generate(trusted_repo, FakeLlm(), monkeypatch, changed_files=None)
+        assert "3 fresh, 0 body-only (skipped), 0 renamed, 0 regenerated" in capsys.readouterr().out
+
+
+class TestRenameCarriesThePage:
+    def _rename(self, repo: Path) -> None:
+        (repo / "c.ts").rename(repo / "d.ts")
+        graph = repo / config.GRAPH_JSON
+        graph.write_text(json.dumps({
+            "nodes": [{"id": n[0], "source_file": n} for n in ("a.ts", "b.ts", "d.ts")],
+            "edges": [{"source": "a", "target": "b"}],
+        }))
+
+    def test_moved_file_keeps_its_page_without_an_llm_call(self, wiki_repo, monkeypatch):
+        _generate(wiki_repo, FakeLlm(), monkeypatch, changed_files=None)
+        self._rename(wiki_repo)
+        fake = FakeLlm()
+        summary = _generate(wiki_repo, fake, monkeypatch, changed_files=None)
+
+        out = wiki_repo / config.LLM_WIKI_DIR
+        assert summary.counts.renamed == 1
+        assert len(fake.prompts) == 1  # the overview only; no page call
+        assert (out / "d.ts.md").is_file() and not (out / "c.ts.md").exists()
+        assert llm_wiki.page_frontmatter(out / "d.ts.md")["source"] == "d.ts"
+
+    def test_copy_of_a_file_is_not_a_rename(self, wiki_repo, monkeypatch):
+        _generate(wiki_repo, FakeLlm(), monkeypatch, changed_files=None)
+        (wiki_repo / "d.ts").write_text((wiki_repo / "c.ts").read_text())
+        graph = wiki_repo / config.GRAPH_JSON
+        graph.write_text(json.dumps({
+            "nodes": [{"id": n[0], "source_file": n} for n in ("a.ts", "b.ts", "c.ts", "d.ts")],
+            "edges": [{"source": "a", "target": "b"}],
+        }))
+        summary = _generate(wiki_repo, FakeLlm(), monkeypatch, changed_files=None)
+
+        assert summary.counts.renamed == 0
+        assert (wiki_repo / config.LLM_WIKI_DIR / "c.ts.md").is_file()
+        assert summary.written == ["d.ts.md"]
 
 
 class TestLlmWikiGenerate:
