@@ -377,6 +377,8 @@ def _gitignore_block() -> str:
         graph view works offline and at a granularity worth looking at.
       - the module tier's incremental content-hash cache (the llm-wiki tier
         keeps its hashes in each page's own frontmatter, so it has no sidecar)
+      - the opt-in visual map (`2brain map`): a ~2 MB page plus a third-party
+        checkout, regenerated on demand
       - CodeBoarding's native working dir (.codeboarding/): its committed,
         canonical copy already lives in <OUT_DIR>/arch/
       - repo-index.json — the one artifact that is derived rather than written.
@@ -402,6 +404,7 @@ def _gitignore_block() -> str:
         f"{config.MODULES_DIR}/.modules-cache.json",
         f"{_OUT}/repo-index.json",
         ".codeboarding/",
+        f"{config.MAP_DIR}/",
         _HASH_MARKER_END,
     ])
 

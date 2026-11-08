@@ -586,6 +586,19 @@ def _documentable_candidates(repo: Path, graph_files: set[str], scope: Scope | N
     raise ValueError("no documentable files found in the dependency graph")
 
 
+def documentable_files(repo_path: str, scope: Scope | None) -> list[str]:
+    """The files the wiki documents: same selection `generate` makes, without generating anything.
+
+    Raises ValueError when there are none, and FileNotFoundError when the
+    graph is missing — the same two errors `generate` raises.
+    """
+    graph_files, adjacency = load_graph(repo_path)
+    if not graph_files and not adjacency:
+        raise FileNotFoundError(f"graph not found or empty: {Path(repo_path) / _GRAPH_JSON_SUBPATH}")
+    graph_files.update(adjacency)
+    return _documentable_candidates(Path(repo_path), graph_files, scope)
+
+
 def _select_targets(
     candidates: list[str],
     page_candidates: list[str],

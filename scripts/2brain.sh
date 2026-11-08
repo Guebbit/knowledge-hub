@@ -117,7 +117,7 @@ if [[ "${1:-}" == "-q" || "${1:-}" == "--quick" ]]; then
 fi
 # ────────────────────────────────────────────────────────────────────────────────
 
-COMMANDS=" all graph check hook reindex query structure remember wiki arch "
+COMMANDS=" all graph check hook reindex query structure remember wiki arch map "
 
 # Commands that are pure-stdlib local reads: no graphify, no CodeBoarding, no
 # LLM, no network — everything else needs the container.
@@ -215,7 +215,19 @@ else
 fi
 
 RESOLVED_ARGS=("${ARGS[@]/__REPO_PATH__//target-repo}")
+
+# `map` runs third-party code (Floorplan), so the repo is mounted READ-ONLY and
+# only its .2brain/map folder is writable. Every other command writes into the
+# repo, so it gets the plain read-write mount.
+declare -a REPO_MOUNTS=(-v "${REPO_PATH}:/target-repo:rw")
+if [[ "$SUBCOMMAND" == "map" ]]; then
+    mkdir -p "${REPO_PATH}/.2brain/map"
+    REPO_MOUNTS=(-v "${REPO_PATH}:/target-repo:ro" -v "${REPO_PATH}/.2brain/map:/target-repo/.2brain/map:rw")
+fi
+
+# REPO_HOST_PATH: where the repo lives on the host, so `map` can print a file:// URL that opens there.
 "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm \
-    -v "${REPO_PATH}:/target-repo:rw" \
+    "${REPO_MOUNTS[@]}" \
+    -e "REPO_HOST_PATH=${REPO_PATH}" \
     scripts \
     python -u /scripts/repo.py "${RESOLVED_ARGS[@]}"

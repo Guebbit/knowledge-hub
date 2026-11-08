@@ -118,7 +118,7 @@ if ($args.Count -gt 0 -and ($args[0] -eq '-q' -or $args[0] -eq '--quick')) {
 }
 # ────────────────────────────────────────────────────────────────────────────────
 
-$commands = @('all', 'graph', 'check', 'hook', 'reindex', 'query', 'structure', 'remember', 'wiki', 'arch')
+$commands = @('all', 'graph', 'check', 'hook', 'reindex', 'query', 'structure', 'remember', 'wiki', 'arch', 'map')
 
 # Scan args: the first argument that is a real directory is the target repo; it is
 # replaced with /target-repo (the in-container mount point). A leading subcommand
@@ -155,8 +155,16 @@ if (-not (Test-Path -LiteralPath $repoPath -PathType Container)) {
 #   docker compose -f docker-compose.windows.yml up -d ollama
 #
 # docker compose run resolves the host path; Docker Desktop maps Windows paths itself.
+# `map` runs third-party code (Floorplan): repo read-only, only .2brain/map writable.
+# REPO_HOST_PATH lets `map` print a file:// URL that opens on the host.
+$repoMounts = @('-v', "${repoPath}:/target-repo:rw")
+if ($outArgs[0] -eq 'map') {
+    New-Item -ItemType Directory -Force -Path (Join-Path $repoPath '.2brain/map') | Out-Null
+    $repoMounts = @('-v', "${repoPath}:/target-repo:ro", '-v', "$(Join-Path $repoPath '.2brain/map'):/target-repo/.2brain/map:rw")
+}
 & docker compose -f $Compose run --rm --no-deps `
-    -v "${repoPath}:/target-repo:rw" `
+    @repoMounts `
+    -e "REPO_HOST_PATH=${repoPath}" `
     scripts `
     python -u /scripts/repo.py @outArgs
 

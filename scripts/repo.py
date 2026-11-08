@@ -21,6 +21,7 @@ Usage (via 2brain.sh alias) — one subcommand per category:
   2brain . --exclude '**/*.test.ts'       # set the documented scope (persists to <repo>/.2brainignore)
   2brain . --include 'src/**,api/**'      # document only these paths
   2brain . --rescope                      # re-ask the include/exclude prompt
+  2brain map .                            # opt-in visual map: .2brain/map/index.html (Floorplan, pinned; never part of `all`)
   2brain arch .                           # architecture layer: component pages + Mermaid diagrams (CodeBoarding)
   2brain arch . --force-all               # full re-analysis (ignore CodeBoarding incremental baseline)
   2brain arch . --dry-run                 # report full-vs-incremental without calling the LLM
@@ -51,6 +52,7 @@ from repo.commands import LayerTargets, run_all, run_arch, run_wiki
 from repo.hook import install_hook
 from repo.injection import AI_TARGETS
 from repo.layers import STRUCTURE_ACTIONS, run_graph, run_query, run_reindex, run_remember, run_structure
+from repo.map_command import run_map
 from repo.options import RunOptions, resolve_ai_target, resolve_mirror_vault
 from repo.presets import ARCH_PRESET_KEYS, GRAPH_PRESET_KEYS, WIKI_PRESET_KEYS, resolve_preset
 from repo.state import check
@@ -180,6 +182,11 @@ def _cmd_structure(args: argparse.Namespace) -> int:
     return run_structure(args.repo, args.action, args.words, kind=args.kind, limit=max(1, args.limit), pretty=args.pretty)
 
 
+def _cmd_map(args: argparse.Namespace) -> int:
+    """`2brain map`: build the opt-in visual map with Floorplan."""
+    return run_map(args.repo)
+
+
 def _cmd_remember(args: argparse.Namespace) -> int:
     """`2brain remember`: persist a memory entry and rebuild the layers."""
     target = _target_for(args.preset)
@@ -233,6 +240,7 @@ _HANDLERS: dict[str, Handler] = {
     "reindex": _cmd_reindex,
     "query": _cmd_query,
     "structure": _cmd_structure,
+    "map": _cmd_map,
     "remember": _cmd_remember,
     "wiki": _cmd_wiki,
     "arch": _cmd_arch,
@@ -351,6 +359,15 @@ def _add_memory_commands(subparsers: argparse._SubParsersAction) -> None:
     _add_ai_target(remember)
 
 
+def _add_map_command(subparsers: argparse._SubParsersAction) -> None:
+    """The opt-in visual map command."""
+    map_parser = subparsers.add_parser(
+        "map",
+        help=f"Build a visual map ({config.MAP_DIR}/index.html) with Floorplan; fetches pinned third-party code, opt-in",
+    )
+    _add_repo_argument(map_parser)
+
+
 def _add_llm_layer_commands(subparsers: argparse._SubParsersAction) -> None:
     """The layers that call an LLM on their own: wiki, arch."""
     out = config.OUT_DIR
@@ -384,6 +401,7 @@ def _build_parser() -> tuple[argparse.ArgumentParser, tuple[str, ...]]:
     _add_graph_commands(subparsers)
     _add_memory_commands(subparsers)
     _add_llm_layer_commands(subparsers)
+    _add_map_command(subparsers)
     return parser, tuple(subparsers.choices)
 
 

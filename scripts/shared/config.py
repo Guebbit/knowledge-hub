@@ -109,6 +109,8 @@ GRAPH_JSON = f"{GRAPHIFY_OUT}/graph.json"
 LLM_WIKI_DIR = f"{OUT_DIR}/llm-wiki"
 MODULES_DIR = f"{OUT_DIR}/modules"
 ARCH_DIR = f"{OUT_DIR}/arch"
+# Opt-in visual map (`2brain map`): Floorplan's output and its pinned checkout.
+MAP_DIR = f"{OUT_DIR}/map"
 
 # Single source of truth for "what 2brain generates". Everything that must ignore
 # generated files derives from these two constants instead of hardcoding its own
