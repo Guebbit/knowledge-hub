@@ -40,6 +40,7 @@ from repo.validate import CheckKind, Problem, correction_prompt, format_problems
 from repo.vault import repo_display_name
 from shared import config
 from shared.config import GENERATED_DIR_PREFIXES
+from shared.model_size import weak_model_warning
 from shared.progress import Progress
 from shared.providers import LlmTarget, call_llm
 from shared.utils import now_iso
@@ -58,10 +59,6 @@ _NEIGHBOR_HOPS = 2
 # Correction rounds after a page fails validation. One: a second round rarely
 # fixes what the first did not, and each is a full LLM call.
 _MAX_CORRECTIONS = 1
-# Problem kinds that earn a correction round. Relationship and empty-section
-# checks run but are not enforced until tuned on a real repo: a false positive
-# costs an LLM call per page.
-_ENFORCED_KINDS = frozenset({CheckKind.STRUCTURE, CheckKind.SYMBOL})
 _MAX_FILE_CHARS = 12000
 _MAX_NEIGHBORS_IN_PROMPT = 15
 _MAX_OVERVIEW_FILES = 60
@@ -410,13 +407,10 @@ class PageResult:
     body: str
     target: LlmTarget
     corrected: bool
+    # Check kinds that flagged the first answer, before any correction.
+    flagged: frozenset[CheckKind]
     # Problems still present after the last allowed correction; empty for a good page.
     unresolved: list[Problem]
-
-
-def _enforced(problems: list[Problem]) -> list[Problem]:
-    """The subset of problems that justify a correction round."""
-    return [p for p in problems if p.kind in _ENFORCED_KINDS]
 
 
 def _generate_page(repo: Path, rel_path: str, neighbors: set[str], target: LlmTarget) -> PageResult:
@@ -433,13 +427,14 @@ def _generate_page(repo: Path, rel_path: str, neighbors: set[str], target: LlmTa
     prompt = _PAGE_PROMPT.format(rel_path=rel_path, neighbors=neighbor_lines, content=content)
     text, used = call_llm(prompt, target)
     body = text.strip() + "\n"
-    problems = _enforced(validate_page(body, rel_path, content, set(ranked)))
+    problems = validate_page(body, rel_path, content, set(ranked))
+    flagged = frozenset(p.kind for p in problems)
     corrected = False
     for _ in range(_MAX_CORRECTIONS if problems else 0):
         text, used = call_llm(correction_prompt(prompt, body, problems), used)
         body, corrected = text.strip() + "\n", True
-        problems = _enforced(validate_page(body, rel_path, content, set(ranked)))
-    return PageResult(body, used, corrected, problems)
+        problems = validate_page(body, rel_path, content, set(ranked))
+    return PageResult(body, used, corrected, flagged, problems)
 
 
 def _generate_overview(
@@ -533,6 +528,8 @@ class PageCounts:
     # Pages that needed a correction round, and pages still invalid after it.
     corrected: int = 0
     unresolved: int = 0
+    # Pages generated this run whose first answer each check flagged.
+    flagged: dict[CheckKind, int] = field(default_factory=dict)
 
     def render(self) -> str:
         """The one-line summary."""
@@ -541,6 +538,14 @@ class PageCounts:
             f"{self.renamed} renamed, {self.regenerated} regenerated "
             f"({self.corrected} corrected, {self.unresolved} unresolved)"
         )
+
+    def render_checks(self) -> list[str]:
+        """One line per check that flagged anything, in `CheckKind` order."""
+        return [
+            f"check {kind.value}: flagged {self.flagged[kind]} of {self.regenerated} pages"
+            for kind in CheckKind
+            if self.flagged.get(kind)
+        ]
 
 
 def count_states(plan: list[PagePlan]) -> PageCounts:
@@ -744,6 +749,7 @@ class WriteOutcome:
     target: LlmTarget
     corrected: int
     unresolved: int
+    flagged: dict[CheckKind, int]
 
 
 def _write_pages(
@@ -763,17 +769,27 @@ def _write_pages(
     pending = [item for item in plan if item.needs_llm]
     written: list[str] = []
     corrected = unresolved = 0
+    flagged = dict.fromkeys(CheckKind, 0)
     progress = Progress(len(pending), "LLM Wiki")
     for item in pending:
         result = _generate_page(repo, item.rel_path, adjacency.get(item.rel_path, set()), target)
         target = result.target
         written.append(_write_page(out_dir, item, result))
         corrected += result.corrected
+        for kind in result.flagged:
+            flagged[kind] += 1
         if result.unresolved:
             unresolved += 1
             print(f"LLM Wiki : warning: {item.rel_path} still has problems:\n{format_problems(result.unresolved)}")
         progress.step(item.rel_path)
-    return WriteOutcome(written, target, corrected, unresolved)
+    return WriteOutcome(written, target, corrected, unresolved, flagged)
+
+
+def _warn_if_weak_model(target: LlmTarget) -> None:
+    """Print the weak-model warning, when `target` is a local model below the size floor."""
+    warning = weak_model_warning(target)
+    if warning:
+        print(f"LLM Wiki : warning: {warning}")
 
 
 def _write_overview(
@@ -853,10 +869,14 @@ def generate(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     moved = _apply_cheap_states(out_dir, plan)
+    if any(item.needs_llm for item in plan):
+        _warn_if_weak_model(target)
     outcome = _write_pages(repo, out_dir, plan, adjacency, target)
     target = outcome.target
     written = moved + outcome.written
-    counts = replace(counts, corrected=outcome.corrected, unresolved=outcome.unresolved)
+    counts = replace(
+        counts, corrected=outcome.corrected, unresolved=outcome.unresolved, flagged=outcome.flagged
+    )
 
     removed = _prune_stale_pages(repo_path, valid_pages)
     for name in removed:
@@ -868,6 +888,8 @@ def generate(
     if not written and not removed:
         print("LLM Wiki : nothing to regenerate (all pages fresh)")
     print(f"LLM Wiki : {counts.render()}")
+    for line in counts.render_checks():
+        print(f"LLM Wiki : {line}")
 
     return WikiSummary(
         dry_run=False,

@@ -234,7 +234,7 @@ Not yet checked: languages other than TypeScript, and the Python and Markdown no
 
 ### 2B status (worker)
 
-- `validate.py` implements all four checks; `llm_wiki._ENFORCED_KINDS` enforces only STRUCTURE and SYMBOL. RELATIONSHIP and EMPTY_SECTION run in `validate_page` but do not trigger a correction round: not tuned against a real model/repo overnight (no Ollama run done).
+- `validate.py` implements all four checks. Update (Phase 7): all four now trigger the one correction round (the `_ENFORCED_KINDS` filter is gone), the summary prints a `check <kind>: flagged N of M pages` line per flagged kind, and a run on a local model under 14B prints a weak-model warning. The relationship and empty-section false-positive rate is still unmeasured on a real model; the summary counts are how to measure it.
 - To check on the morning run: false positives from SYMBOL, e.g. a model backticking a language type or keyword (`Promise`, `void`) that does not occur in the file. Watch the `corrected`/`unresolved` counts in the `LLM Wiki :` summary line. If they are high on good pages, loosen `check_symbols` before enforcing more.
 - Unresolved pages are kept and warned about, per the plan's decision.
 

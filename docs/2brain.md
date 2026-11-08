@@ -342,6 +342,19 @@ That header does three jobs. The page is self-describing rather than relying on 
 
 Model selection: `--preset NAME` > `REPO_PRESET_WIKI` > `REPO_PRESET_GRAPH` > default preset. Use a fast model for routine updates and a big model for `--force-all` rebuilds. Wiki generation goes through the shared `call_llm` path, so any provider works here — including the subscription-backed CLI providers `claude-code` and `copilot-cli` (no metered API key; `copilot-cli` draws on your GitHub Copilot request allowance). See **[docs/2brain-quick.md](2brain-quick.md#presets--mixing-local-and-paid-models)** for the provider list.
 
+**Page checks.** Every generated page is checked against what the wiki already knows, and a page that fails is sent back to the model **once** with only the list of problems (and the closest real name where there is one). A page still wrong after that is kept and warned about — one imperfect page never stops a run. Four checks, all of which trigger the correction round:
+
+| Check | Flags |
+|---|---|
+| `structure` | wrong title, missing `## Purpose` / `## Key elements` / `## Relationships`, text before the title, whole page in a code fence |
+| `symbol` | a backticked name under Key elements that does not occur in the file |
+| `relationship` | a file named under Relationships that is not one of the page's graph neighbours |
+| `empty-section` | a section with almost no text |
+
+The end-of-run summary adds one line per check that flagged anything, counted over the pages generated in that run: `LLM Wiki : check relationship: flagged 31 of 400 pages`. The count is of the first answer, so a page the correction fixed still counts.
+
+**Weak-model warning.** When a run is about to make page calls on a local (`ollama`) model whose name carries a size below **14B** (`qwen3:8b`, `llama3.2:3b`), it prints a warning first: small models invent more symbols and relationships, and the wiki quality drops. 14B or larger is recommended. Hosted models, and names with no size in them, print nothing. The floor is `WEAK_MODEL_BELOW_BILLIONS` in `scripts/shared/model_size.py`.
+
 After generation the wiki pages are folded into the semantic index (`2brain query` retrieves them) and referenced from `REPO_CONTEXT.md`. Wiki pages are **generated artifacts — never edit them by hand**; regenerate with `2brain wiki <repo>`.
 
 **These pages are the machine tier and are not mirrored into the vault.** One page per file is the right granularity for retrieval and the wrong one for a human. The same run builds the [module tier](#module-tier-2brainmodules) on top of them, and that is what reaches Obsidian. Keep human-written project notes in `vault/Projects/<repo-name>/Notes/` so they are never touched by a refresh.

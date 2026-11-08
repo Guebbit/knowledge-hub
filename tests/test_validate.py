@@ -125,6 +125,15 @@ class TestFormatting:
 
 _TARGET = LlmTarget("test", "model-a")
 
+# The one-file fixture graph has no neighbors, so a good page there names none.
+_STANDALONE = "Standalone: it uses no other files."
+
+
+def _fixture_page(key_elements: str = "- `parseConfig` reads config", relationships: str = _STANDALONE) -> str:
+    """A page that is valid for the one-file fixture graph (no neighbors to name)."""
+    return _page(key_elements, relationships)
+
+
 
 class ScriptedLlm:
     """Replies from a script, one per call; the last reply repeats."""
@@ -161,13 +170,13 @@ def _run(repo: Path, llm: ScriptedLlm, monkeypatch):
 
 class TestCorrectionLoop:
     def test_good_page_costs_no_extra_call(self, one_file_repo, monkeypatch):
-        llm = ScriptedLlm(_page())
+        llm = ScriptedLlm(_fixture_page())
         summary = _run(one_file_repo, llm, monkeypatch)
         assert _page_calls(llm) == 1
         assert summary.counts.corrected == 0 and summary.counts.unresolved == 0
 
     def test_bad_symbol_gets_exactly_one_correction_naming_the_closest(self, one_file_repo, monkeypatch):
-        llm = ScriptedLlm(_page("- `parseConfg` reads config"), _page())
+        llm = ScriptedLlm(_fixture_page("- `parseConfg` reads config"), _fixture_page())
         summary = _run(one_file_repo, llm, monkeypatch)
 
         assert _page_calls(llm) == 2
@@ -177,7 +186,7 @@ class TestCorrectionLoop:
         assert "parseConfg" not in written
 
     def test_second_failure_is_kept_with_a_warning_and_no_third_call(self, one_file_repo, monkeypatch, capsys):
-        llm = ScriptedLlm(_page("- `parseConfg`"))
+        llm = ScriptedLlm(_fixture_page("- `parseConfg`"))
         summary = _run(one_file_repo, llm, monkeypatch)
 
         assert _page_calls(llm) == 2
@@ -185,7 +194,65 @@ class TestCorrectionLoop:
         assert "src/a.ts still has problems" in capsys.readouterr().out
         assert (one_file_repo / config.LLM_WIKI_DIR / "src/a.ts.md").is_file()
 
-    def test_relationship_problems_are_not_enforced_yet(self, one_file_repo, monkeypatch):
-        llm = ScriptedLlm(_page(relationships="Calls `src/invented.ts`."))
-        _run(one_file_repo, llm, monkeypatch)
-        assert _page_calls(llm) == 1
+    def test_invented_relationship_gets_a_correction_round(self, one_file_repo, monkeypatch):
+        llm = ScriptedLlm(_fixture_page(relationships="Calls `src/invented.ts`."), _fixture_page(relationships=_STANDALONE))
+        summary = _run(one_file_repo, llm, monkeypatch)
+
+        assert _page_calls(llm) == 2
+        assert summary.counts.corrected == 1 and summary.counts.unresolved == 0
+
+    def test_empty_section_gets_a_correction_round(self, one_file_repo, monkeypatch):
+        llm = ScriptedLlm(_fixture_page(relationships=""), _fixture_page())
+        summary = _run(one_file_repo, llm, monkeypatch)
+
+        assert _page_calls(llm) == 2
+        assert summary.counts.corrected == 1
+
+
+class TestCheckSummary:
+    def test_counts_pages_flagged_by_each_check_even_when_the_correction_fixes_them(
+        self, one_file_repo, monkeypatch, capsys
+    ):
+        llm = ScriptedLlm(_fixture_page(relationships="Calls `src/invented.ts`."), _fixture_page())
+        summary = _run(one_file_repo, llm, monkeypatch)
+
+        assert summary.counts.flagged[CheckKind.RELATIONSHIP] == 1
+        assert summary.counts.flagged[CheckKind.SYMBOL] == 0
+        assert "LLM Wiki : check relationship: flagged 1 of 1 pages" in capsys.readouterr().out
+
+    def test_a_good_page_prints_no_check_lines(self, one_file_repo, monkeypatch, capsys):
+        _run(one_file_repo, ScriptedLlm(_fixture_page()), monkeypatch)
+        assert "check " not in capsys.readouterr().out
+
+    def test_render_checks_lists_only_flagged_kinds_in_check_order(self):
+        counts = llm_wiki.PageCounts(
+            regenerated=400,
+            flagged={CheckKind.EMPTY_SECTION: 2, CheckKind.STRUCTURE: 0, CheckKind.SYMBOL: 5},
+        )
+        assert counts.render_checks() == [
+            "check symbol: flagged 5 of 400 pages",
+            "check empty-section: flagged 2 of 400 pages",
+        ]
+
+
+class TestWeakModelWarning:
+    def test_small_local_model_is_warned_before_any_page_call(self, one_file_repo, monkeypatch, capsys):
+        monkeypatch.setattr(llm_wiki, "call_llm", ScriptedLlm(_fixture_page()))
+        llm_wiki.generate(str(one_file_repo), LlmTarget("ollama", "qwen3:8b"), changed_files=None)
+
+        out = capsys.readouterr().out
+        assert "qwen3:8b is a small model" in out and "14B+" in out
+
+    def test_big_local_model_is_not_warned(self, one_file_repo, monkeypatch, capsys):
+        monkeypatch.setattr(llm_wiki, "call_llm", ScriptedLlm(_fixture_page()))
+        llm_wiki.generate(str(one_file_repo), LlmTarget("ollama", "qwen3:27b"), changed_files=None)
+        assert "small model" not in capsys.readouterr().out
+
+    def test_no_warning_when_nothing_needs_the_llm(self, one_file_repo, monkeypatch, capsys):
+        monkeypatch.setattr(llm_wiki, "call_llm", ScriptedLlm(_fixture_page()))
+        small = LlmTarget("ollama", "qwen3:8b")
+        llm_wiki.generate(str(one_file_repo), small, changed_files=None)
+        capsys.readouterr()
+
+        llm_wiki.generate(str(one_file_repo), small, changed_files=None)
+        assert "small model" not in capsys.readouterr().out
