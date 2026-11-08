@@ -129,13 +129,13 @@ Start strict only on 1 and 2; make 3 and 4 return problems too but check on a re
    - `find(graph, words, kind=None, limit=15)` — match on label/path/community name.
    - `show(graph, id_or_path)` — the node, its community, in/out edges grouped by relation.
    - `shortest_path(graph, a, b)` — BFS on the undirected adjacency; return the node/edge chain or `None`.
-2. CLI: `2brain graph overview|find|show|path`. Output JSON by default (agents read it), `--pretty` for humans.
+2. CLI: `2brain structure overview|find|show|path`. Output JSON by default (agents read it), `--pretty` for humans.
 3. Add the commands to the generated `REPO_CONTEXT.md` query section so editor-injected assistants learn them (see `injection.py` / `layers.py`).
 4. Tests in `tests/test_graph_query.py` using a small hand-built graph fixture: path found, path absent, ambiguous id, empty graph.
 
-**Host constraint:** `query` and `check` run on the host with no container, pure stdlib (CLAUDE.md). `2brain graph` must too. Before wiring it, confirm that importing `repo.llm_wiki` (or whatever you import for `load_graph`) on the host pulls in nothing outside the stdlib. If it does, move the graph loading into a small stdlib-only module and have `llm_wiki` import from it. Look at how `main.py` decides host vs container for `query`/`check` and join that list.
+**Host constraint:** `query` and `check` run on the host with no container, pure stdlib (CLAUDE.md). `2brain structure` must too. Before wiring it, confirm that importing `repo.llm_wiki` (or whatever you import for `load_graph`) on the host pulls in nothing outside the stdlib. If it does, move the graph loading into a small stdlib-only module and have `llm_wiki` import from it. Look at how `main.py` decides host vs container for `query`/`check` and join that list.
 
-**Done when:** `2brain graph path <fileA> <fileB>` prints the chain on a real repo (try vue-toolkit), and `REPO_CONTEXT.md` mentions the commands.
+**Done when:** `2brain structure path <fileA> <fileB>` prints the chain on a real repo (try vue-toolkit), and `REPO_CONTEXT.md` mentions the commands.
 
 ---
 
@@ -187,7 +187,7 @@ Only after 3.0 picked (a) or (b).
 
 1. 2A → commit `Phase 1: wiki skips body-only edits (signature fingerprints)`
 2. 2B → commit `Phase 2: wiki pages are validated and corrected once`
-3. 2C → commit `Phase 3: 2brain graph path/find/show/overview`
+3. 2C → commit `Phase 3: 2brain structure path/find/show/overview`
 4. 3.0 → commit docs only
 5. 3.1–3.2 only if 3.0 says go
 

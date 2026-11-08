@@ -117,11 +117,11 @@ if [[ "${1:-}" == "-q" || "${1:-}" == "--quick" ]]; then
 fi
 # ────────────────────────────────────────────────────────────────────────────────
 
-COMMANDS=" all graph check hook reindex query remember wiki arch "
+COMMANDS=" all graph check hook reindex query structure remember wiki arch "
 
 # Commands that are pure-stdlib local reads: no graphify, no CodeBoarding, no
 # LLM, no network — everything else needs the container.
-LOCAL_SAFE=" query check "
+LOCAL_SAFE=" query check structure "
 
 # --host / --container force the mode for this invocation; strip them out
 # before the arg scan below so they never get passed through to repo.py.

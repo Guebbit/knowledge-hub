@@ -10,6 +10,7 @@ Usage (via 2brain.sh alias) — one subcommand per category:
   2brain check .                          # staleness check vs last baseline
   2brain hook .                           # install stale-warning post-commit hook
   2brain query . "how do I run tests?" --top-k 5
+  2brain structure . path src/a.ts src/b.ts   # how does a reach b? (JSON; also: overview, find WORDS, show REF)
   2brain remember . "Use pytest -q for unit tests" --kind runbook
   2brain reindex .                        # rebuild semantic index + selected AI injection from existing artifacts
   2brain wiki .                           # incremental LLM wiki (changed files + 2-hop graph neighbors)
@@ -49,7 +50,7 @@ from repo import scope as repo_scope
 from repo.commands import LayerTargets, run_all, run_arch, run_wiki
 from repo.hook import install_hook
 from repo.injection import AI_TARGETS
-from repo.layers import run_graph, run_query, run_reindex, run_remember
+from repo.layers import STRUCTURE_ACTIONS, run_graph, run_query, run_reindex, run_remember, run_structure
 from repo.options import RunOptions, resolve_ai_target, resolve_mirror_vault
 from repo.presets import ARCH_PRESET_KEYS, GRAPH_PRESET_KEYS, WIKI_PRESET_KEYS, resolve_preset
 from repo.state import check
@@ -174,6 +175,11 @@ def _cmd_query(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_structure(args: argparse.Namespace) -> int:
+    """`2brain structure`: overview / find / show / path over the graphify graph."""
+    return run_structure(args.repo, args.action, args.words, kind=args.kind, limit=max(1, args.limit), pretty=args.pretty)
+
+
 def _cmd_remember(args: argparse.Namespace) -> int:
     """`2brain remember`: persist a memory entry and rebuild the layers."""
     target = _target_for(args.preset)
@@ -226,6 +232,7 @@ _HANDLERS: dict[str, Handler] = {
     "hook": _cmd_hook,
     "reindex": _cmd_reindex,
     "query": _cmd_query,
+    "structure": _cmd_structure,
     "remember": _cmd_remember,
     "wiki": _cmd_wiki,
     "arch": _cmd_arch,
@@ -323,6 +330,17 @@ def _add_memory_commands(subparsers: argparse._SubParsersAction) -> None:
     _add_repo_argument(query)
     query.add_argument("text", metavar="TEXT", help="Question to run against the semantic index")
     query.add_argument("--top-k", type=int, default=5, metavar="N", help="Number of semantic query matches to return (default: 5)")
+
+    structure = subparsers.add_parser(
+        "structure",
+        help="Structural lookup over the graph: overview, find WORDS, show REF, path FROM TO (JSON)",
+    )
+    _add_repo_argument(structure)
+    structure.add_argument("action", choices=STRUCTURE_ACTIONS, help="overview | find WORDS... | show REF | path FROM TO")
+    structure.add_argument("words", nargs="*", metavar="ARG", help="Words for find, a node id/file path/label for show, two of them for path")
+    structure.add_argument("--kind", metavar="KIND", help="find: keep only nodes of this kind (file, function, class, ...)")
+    structure.add_argument("--limit", type=int, default=15, metavar="N", help="find: maximum matches (default: 15)")
+    structure.add_argument("--pretty", action="store_true", help="Indent the JSON for reading")
 
     remember = subparsers.add_parser("remember", help="Persist a durable repository memory entry")
     _add_repo_argument(remember)

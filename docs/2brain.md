@@ -47,6 +47,7 @@ Everything from here on is the detail behind those commands.
 | `2brain check <repo>` | Is the graph stale vs. the baseline commit? |
 | `2brain hook <repo>` | Install the stale-warning post-commit hook |
 | `2brain query <repo> "…"` | Semantic retrieval over artifacts + memory (`--top-k N`) |
+| `2brain structure <repo> overview\|find WORDS\|show REF\|path FROM TO` | Structural lookup over the graphify graph, JSON out (`--pretty`, `--kind`, `--limit`). Host-runnable like `query` |
 | `2brain remember <repo> "…"` | Store a durable memory entry (`--kind fact\|decision\|runbook`) |
 | `2brain wiki <repo>` | Generate/update the living per-file wiki |
 | `2brain arch <repo>` | Generate/update the architecture layer (component docs + Mermaid diagrams) |

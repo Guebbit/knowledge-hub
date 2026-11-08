@@ -137,6 +137,10 @@ def _routing_rules(repo: Path, *, head: str) -> str:
     if f"{_OUT}/EXECUTION.md" in present:
         rules.append(f'- **"How do I run / build / test / deploy this?"** → `{_OUT}/EXECUTION.md`.')
     rules.append(
+        '- **"How does X reach Y?" / "what depends on X?"** → '
+        '`2brain structure <repo-path> path <fileA> <fileB>` or `show <file>` (JSON, from the dependency graph).'
+    )
+    rules.append(
         '- **Anything else, or you don\'t know which file** → `2brain query <repo-path> "question"`.'
     )
     freshness = _freshness_note(head)
@@ -538,6 +542,10 @@ def write_repo_context(
     lines.append("")
     lines.append("## Query")
     lines.append("- Semantic query: `2brain query <repo-path> \"your question\" --top-k 5`")
+    lines.append(
+        "- Structure (how things connect, JSON): "
+        '`2brain structure <repo-path> overview`, `find <words>`, `show <file-or-symbol>`, `path <from> <to>`'
+    )
     lines.append("- Add durable memory: `2brain remember <repo-path> \"fact/decision/runbook\" --kind fact`")
     lines.append("")
 

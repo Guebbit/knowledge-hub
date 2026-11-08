@@ -9,13 +9,15 @@ The wiki and arch commands (repo/commands.py) reuse the same tail.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from repo import git
+from repo import git, graph_query
 from repo import index as repo_index
 from repo import injection as repo_injection
 from repo import memory as repo_memory
 from repo.execution import generate as execution_generate
+from repo.graph_data import Graph, load_model
 from repo.graphify import run_graphify
 from repo.state import baseline_head, refresh_state_layers, write_state
 from shared import config
@@ -204,6 +206,55 @@ def run_remember(
     )
     print(f"Memory   : stored [{entry['kind']}] {entry['text']}")
     rebuild_at_head(repo_path, target, mode="memory-update", ai_target=ai_target)
+
+
+# `2brain structure` actions and how many positional arguments each takes
+# (None = one or more).
+_STRUCTURE_ARITY: dict[str, int | None] = {"overview": 0, "find": None, "show": 1, "path": 2}
+
+# The action names, for the CLI parser's `choices`.
+STRUCTURE_ACTIONS = tuple(_STRUCTURE_ARITY)
+
+
+def _load_structure_graph(repo_path: str) -> Graph:
+    """The typed graph for a repo, or a UserError saying how to build it."""
+    graph = load_model(Path(repo_path) / config.GRAPH_JSON)
+    if graph is None:
+        raise UserError("graph not found or unreadable — run '2brain graph <repo>' first")
+    return graph
+
+
+def _structure_answer(graph: Graph, action: str, args: list[str], kind: str | None, limit: int) -> dict[str, object]:
+    """Dispatch one `structure` action to its pure query."""
+    if action == "overview":
+        return graph_query.overview(graph)
+    if action == "find":
+        return graph_query.find(graph, args, kind=kind, limit=limit)
+    if action == "show":
+        return graph_query.show(graph, args[0])
+    return graph_query.path(graph, args[0], args[1])
+
+
+def _check_structure_args(action: str, args: list[str]) -> None:
+    """Raise a UserError when the action got the wrong number of arguments."""
+    wanted = _STRUCTURE_ARITY[action]
+    if wanted is None and not args:
+        raise UserError(f"structure {action} needs at least one word")
+    if wanted is not None and len(args) != wanted:
+        raise UserError(f"structure {action} takes {wanted} argument(s), got {len(args)}")
+
+
+def run_structure(
+    repo_path: str, action: str, args: list[str], *, kind: str | None, limit: int, pretty: bool
+) -> int:
+    """Print a structural answer as JSON; the exit code is 1 when the answer is an error.
+
+    JSON by default because the reader is an agent. `pretty` only indents it.
+    """
+    _check_structure_args(action, args)
+    answer = _structure_answer(_load_structure_graph(repo_path), action, args, kind, limit)
+    print(json.dumps(answer, indent=2 if pretty else None, ensure_ascii=False))
+    return 1 if "error" in answer else 0
 
 
 def _print_query_match(position: int, item: dict[str, object]) -> None:

@@ -119,3 +119,19 @@ class TestGraphReportHighlights:
         (graphify_out / "GRAPH_REPORT.md").write_text("# Graph Report\n\n## Summary\n\n- 5 nodes\n")
 
         assert injection._graph_report_highlights(tmp_path) == ""
+
+
+class TestStructureCommandsAreAdvertised:
+    """Editor-injected assistants only use `2brain structure` if REPO_CONTEXT.md names it."""
+
+    def test_routing_rules_point_reachability_questions_at_structure_path(self, tmp_path):
+        assert "2brain structure <repo-path> path" in injection._routing_rules(tmp_path, head="")
+
+    def test_repo_context_lists_every_structure_action(self, tmp_path):
+        out = injection.write_repo_context(
+            str(tmp_path), provider="p", model="m", index_revision="r", index_chunks=0, memory_count=0
+        )
+        text = out.read_text(encoding="utf-8")
+        for action in ("overview", "find", "show", "path"):
+            assert action in text.split("## Query")[1]
+        assert "2brain structure" in text

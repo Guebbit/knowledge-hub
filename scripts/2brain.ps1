@@ -118,7 +118,7 @@ if ($args.Count -gt 0 -and ($args[0] -eq '-q' -or $args[0] -eq '--quick')) {
 }
 # ────────────────────────────────────────────────────────────────────────────────
 
-$commands = @('all', 'graph', 'check', 'hook', 'reindex', 'query', 'remember', 'wiki', 'arch')
+$commands = @('all', 'graph', 'check', 'hook', 'reindex', 'query', 'structure', 'remember', 'wiki', 'arch')
 
 # Scan args: the first argument that is a real directory is the target repo; it is
 # replaced with /target-repo (the in-container mount point). A leading subcommand

@@ -27,13 +27,13 @@ tier on top of them. See docs/2brain-internals.md §8.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
 from repo import git
+from repo.graph_data import edge_endpoints, node_id, node_path, raw_edges, raw_nodes, read_graph_data
 from repo.scope import Scope
 from repo.signature import Declaration, signature_of
 from repo.validate import CheckKind, Problem, correction_prompt, format_problems, validate_page
@@ -190,62 +190,7 @@ def _hash_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _node_path(node: object) -> str | None:
-    """Extract a repo-relative file path from a graph node of unknown shape.
-
-    `source_file` comes first: graphify 0.9.x emits symbol-level nodes whose
-    `id` is a mangled slug ("husky_applypatch_msg"), not a path — trusting `id`
-    there yields a file set that matches nothing on disk. `id`/`name` stay last
-    for older graphs whose nodes carried the path in one of those keys.
-    """
-    if isinstance(node, str):
-        return node
-    if not isinstance(node, dict):
-        return None
-    for key in ("source_file", "path", "file", "file_path", "filepath", "id", "name"):
-        value = node.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _node_id(node: object) -> str | None:
-    """Extract the identifier that graph edges use to reference this node."""
-    if isinstance(node, str):
-        return node
-    if not isinstance(node, dict):
-        return None
-    for key in ("id", "name", "path", "file"):
-        value = node.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _edge_endpoints(edge: object) -> tuple[str, str] | None:
-    """Extract (source, target) file identifiers from a graph edge of unknown shape."""
-    if not isinstance(edge, dict):
-        return None
-    for src_key, dst_key in (("source", "target"), ("from", "to"), ("src", "dst")):
-        src = edge.get(src_key)
-        dst = edge.get(dst_key)
-        if isinstance(src, str) and isinstance(dst, str) and src and dst:
-            return src, dst
-    return None
-
-
-def _read_graph_data(graph_path: Path) -> dict[str, object] | None:
-    """graph.json parsed as an object, or None when missing, corrupt, or not an object."""
-    if not graph_path.exists():
-        return None
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _read_nodes(raw_nodes: object) -> tuple[set[str], dict[str, str]]:
+def _read_nodes(nodes: list[object]) -> tuple[set[str], dict[str, str]]:
     """(file paths, node id → file path) from the graph's node list.
 
     Edges reference nodes by id, which is not the file path on symbol-level
@@ -253,17 +198,15 @@ def _read_nodes(raw_nodes: object) -> tuple[set[str], dict[str, str]]:
     """
     files: set[str] = set()
     path_by_id: dict[str, str] = {}
-    if not isinstance(raw_nodes, list):
-        return files, path_by_id
-    for node in raw_nodes:
-        path = _node_path(node)
+    for node in nodes:
+        path = node_path(node)
         if not path:
             continue
         path = path.lstrip("./")
         files.add(path)
-        node_id = _node_id(node)
-        if node_id:
-            path_by_id[node_id] = path
+        ident = node_id(node)
+        if ident:
+            path_by_id[ident] = path
     return files, path_by_id
 
 
@@ -280,7 +223,7 @@ def _declaration_of(node: object) -> tuple[str, Declaration] | None:
     """
     if not isinstance(node, dict):
         return None
-    path, label = _node_path(node), node.get("label")
+    path, label = node_path(node), node.get("label")
     location = node.get("source_location")
     if not path or not isinstance(label, str) or not isinstance(location, str):
         return None
@@ -307,12 +250,11 @@ def load_declarations(repo_path: str) -> GraphDeclarations:
     Shares `_read_graph_data` and `_node_path` with `load_graph`, so both read
     the same file the same way.
     """
-    data = _read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
+    data = read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
     if data is None:
         return GraphDeclarations("", {})
     by_file: dict[str, list[Declaration]] = {}
-    raw_nodes = data.get("nodes")
-    for node in raw_nodes if isinstance(raw_nodes, list) else []:
+    for node in raw_nodes(data):
         found = _declaration_of(node)
         if found:
             by_file.setdefault(found[0], []).append(found[1])
@@ -359,13 +301,11 @@ def trusted_declarations(repo_path: str) -> dict[str, list[Declaration]]:
     return {path: found for path, found in graph.by_file.items() if path not in dirty}
 
 
-def _build_adjacency(raw_edges: object, path_by_id: dict[str, str]) -> dict[str, set[str]]:
+def _build_adjacency(edges: list[object], path_by_id: dict[str, str]) -> dict[str, set[str]]:
     """Undirected file → neighbor-files map from the graph's edge list."""
     adjacency: dict[str, set[str]] = {}
-    if not isinstance(raw_edges, list):
-        return adjacency
-    for edge in raw_edges:
-        endpoints = _edge_endpoints(edge)
+    for edge in edges:
+        endpoints = edge_endpoints(edge)
         if not endpoints:
             continue
         src = path_by_id.get(endpoints[0], endpoints[0]).lstrip("./")
@@ -385,12 +325,11 @@ def load_graph(repo_path: str) -> tuple[set[str], dict[str, set[str]]]:
     Parses defensively: node/edge key names vary across graphify versions.
     Returns empty structures when the graph file is missing or unreadable.
     """
-    data = _read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
+    data = read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
     if data is None:
         return set(), {}
-    files, path_by_id = _read_nodes(data.get("nodes") or data.get("files") or [])
-    raw_edges = data.get("edges") or data.get("links") or data.get("relations") or []
-    return files, _build_adjacency(raw_edges, path_by_id)
+    files, path_by_id = _read_nodes(raw_nodes(data))
+    return files, _build_adjacency(raw_edges(data), path_by_id)
 
 
 def expand_neighbors(seeds: set[str], adjacency: dict[str, set[str]], hops: int = _NEIGHBOR_HOPS) -> set[str]:
