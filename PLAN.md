@@ -14,7 +14,7 @@ Roles: the **worker** (you, the implementing instance) does the work. The **vice
 - If a "Risk" or "verify" note in this plan fails, stop that step, write it under `## Findings`, message the vice-manager, and continue with an independent step.
 - When a phase is committed, send the vice-manager a 3-line status: phase, commit hash, test result.
 - Do not start Part 3 before the vice-manager says go.
-- Tests run in the container (`docker compose` / `podman compose`, see `CONTAINER_ENGINE` in `.env`), not bare-metal, except `query`/`check`.
+- Run `make check` (ruff + pytest in a throwaway `.venv`, see `Makefile`) before every commit. It must be green. The pipeline itself (graphify, LLM calls) only runs through compose; the test suite does not need it. To try graphify's extractor, `podman run --rm --entrypoint python -v <dir>:/t:Z localhost/knowledge-hub_scripts:latest ...` works.
 
 ## Ground rules (from CLAUDE.md — non-negotiable)
 
