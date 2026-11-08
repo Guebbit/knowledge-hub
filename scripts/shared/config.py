@@ -103,6 +103,13 @@ STATE_FILE = ".2brain-state.json"
 # graph/ directory in the *target* repo from extraction.
 GRAPHIFY_OUT = f"{OUT_DIR}/graphify-out"
 
+# Where each layer writes, relative to the target repo root. One literal each,
+# so renaming a layer directory is a one-line change here.
+GRAPH_JSON = f"{GRAPHIFY_OUT}/graph.json"
+LLM_WIKI_DIR = f"{OUT_DIR}/llm-wiki"
+MODULES_DIR = f"{OUT_DIR}/modules"
+ARCH_DIR = f"{OUT_DIR}/arch"
+
 # Single source of truth for "what 2brain generates". Everything that must ignore
 # generated files derives from these two constants instead of hardcoding its own
 # copy: the git staleness pathspecs, _is_generated_path(), and the wiki's

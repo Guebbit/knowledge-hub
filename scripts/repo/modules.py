@@ -45,15 +45,16 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from repo.vault import mirror_markdown_tree, repo_display_name
+from repo.vault import mirror_layer, prune_markdown, repo_display_name
 from shared import config
 from shared.progress import Progress
-from shared.providers import call_llm
+from shared.providers import LlmTarget, call_llm
 from shared.utils import now_iso
 
-_MODULES_SUBPATH = Path(config.OUT_DIR) / "modules"
+_MODULES_SUBPATH = Path(config.MODULES_DIR)
 _CACHE_FILENAME = ".modules-cache.json"
 _INDEX_FILENAME = "INDEX.md"
 _ROOT_MODULE = ""
@@ -170,6 +171,87 @@ def _is_test_tree(module: str) -> bool:
     return bool(module) and module.split("/", 1)[0] in _TEST_DIR_NAMES
 
 
+def _subtree_index(direct: dict[str, list[str]]) -> tuple[dict[str, int], dict[str, set[str]]]:
+    """(file count per directory subtree, child directories per directory), both keyed by directory."""
+    subtree: dict[str, int] = {}
+    children: dict[str, set[str]] = {}
+    for directory, members in direct.items():
+        node = directory
+        subtree[node] = subtree.get(node, 0) + len(members)
+        while node != _ROOT_MODULE:
+            parent = _parent(node)
+            children.setdefault(parent, set()).add(node)
+            subtree[parent] = subtree.get(parent, 0) + len(members)
+            node = parent
+    subtree.setdefault(_ROOT_MODULE, 0)
+    return subtree, children
+
+
+def _split_into_modules(direct: dict[str, list[str]]) -> set[str]:
+    """Directories that become modules: the top-down split by subtree size."""
+    subtree, children = _subtree_index(direct)
+    selected: set[str] = set()
+
+    def visit(directory: str) -> None:
+        kids = children.get(directory, set())
+        if subtree.get(directory, 0) <= _MAX_FILES_PER_MODULE or not kids:
+            selected.add(directory)
+            return
+        for child in kids:
+            visit(child)
+        if direct.get(directory):
+            selected.add(directory)
+
+    visit(_ROOT_MODULE)
+    return selected
+
+
+def _next_merge(grouped: dict[str, list[str]]) -> str | None:
+    """The module to promote into its parent next, or None when only the root is left.
+
+    Test trees merge first, however large, so domain modules never lose their
+    slot to one (M1) — is_test_tree sorts before size before name. Within the
+    test tier, a merge that stays inside it (tests/support -> tests) goes before
+    one that would promote a node out to a non-test parent (tests -> ROOT) —
+    otherwise the smallest surviving test node keeps winning ties and escapes to
+    ROOT before its siblings converge, scattering test content into the
+    repo-root note instead of one place.
+    """
+    mergeable = [m for m in grouped if m != _ROOT_MODULE]
+    if not mergeable:
+        return None
+    return min(
+        mergeable,
+        key=lambda m: (
+            0 if _is_test_tree(m) else 1,
+            0 if _is_test_tree(m) and _is_test_tree(_parent(m)) else 1,
+            len(grouped[m]),
+            m,
+        ),
+    )
+
+
+def _merge_to_limit(files: list[str], selected: set[str], grouped: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Merge the smallest modules into their parent until the count is legible.
+
+    Promoting a module to its parent does not always reduce the count on the
+    step that does it (the parent can absorb the child's files while the other
+    children stay separate), so bail out if a pass makes no progress rather
+    than risk spinning.
+    """
+    while len(grouped) > _MAX_MODULES:
+        smallest = _next_merge(grouped)
+        if smallest is None:
+            break
+        selected.discard(smallest)
+        selected.add(_parent(smallest))
+        merged = _assign(files, selected)
+        if set(merged) == set(grouped):
+            break
+        grouped = merged
+    return grouped
+
+
 def select_modules(files: list[str]) -> dict[str, list[str]]:
     """Group files into modules by directory, splitting big trees and merging small ones.
 
@@ -188,67 +270,8 @@ def select_modules(files: list[str]) -> dict[str, list[str]]:
     for rel in files:
         direct.setdefault(_directory_of(rel), []).append(rel)
 
-    # Subtree totals and the child-directory map, both keyed by directory.
-    subtree: dict[str, int] = {}
-    children: dict[str, set[str]] = {}
-    for directory, members in direct.items():
-        node = directory
-        subtree[node] = subtree.get(node, 0) + len(members)
-        while node != _ROOT_MODULE:
-            parent = _parent(node)
-            children.setdefault(parent, set()).add(node)
-            subtree[parent] = subtree.get(parent, 0) + len(members)
-            node = parent
-    subtree.setdefault(_ROOT_MODULE, 0)
-
-    selected: set[str] = set()
-
-    def visit(directory: str) -> None:
-        kids = children.get(directory, set())
-        if subtree.get(directory, 0) <= _MAX_FILES_PER_MODULE or not kids:
-            selected.add(directory)
-            return
-        for child in kids:
-            visit(child)
-        if direct.get(directory):
-            selected.add(directory)
-
-    visit(_ROOT_MODULE)
-
-    grouped = _assign(files, selected)
-
-    # Merge the smallest modules into their parent until the count is legible.
-    # Promoting a module to its parent does not always reduce the count on the
-    # step that does it (the parent can absorb the child's files while the other
-    # children stay separate), so bail out if a pass makes no progress rather
-    # than risk spinning.
-    while len(grouped) > _MAX_MODULES:
-        mergeable = [m for m in grouped if m != _ROOT_MODULE]
-        if not mergeable:
-            break
-        # Test trees merge first, however large, so domain modules never lose
-        # their slot to one (M1) — is_test_tree sorts before size before name.
-        # Within the test tier, a merge that stays inside it (tests/support ->
-        # tests) goes before one that would promote a node out to a non-test
-        # parent (tests -> ROOT) — otherwise the smallest surviving test node
-        # keeps winning ties and escapes to ROOT before its siblings converge,
-        # scattering test content into the repo-root note instead of one place.
-        smallest = min(
-            mergeable,
-            key=lambda m: (
-                0 if _is_test_tree(m) else 1,
-                0 if _is_test_tree(m) and _is_test_tree(_parent(m)) else 1,
-                len(grouped[m]),
-                m,
-            ),
-        )
-        selected.discard(smallest)
-        selected.add(_parent(smallest))
-        merged = _assign(files, selected)
-        if set(merged) == set(grouped):
-            break
-        grouped = merged
-    return grouped
+    selected = _split_into_modules(direct)
+    return _merge_to_limit(files, selected, _assign(files, selected))
 
 
 def _assign(files: list[str], selected: set[str]) -> dict[str, list[str]]:
@@ -429,28 +452,27 @@ def _wikilinks(modules: list[str], repo_name: str) -> str:
 def _render_note(
     module: str,
     *,
-    body: str,
+    entry: dict[str, str],
     members: list[str],
     purposes: dict[str, str],
     linked: list[str],
     repo_name: str,
-    updated: str,
     diagram: str = "",
 ) -> str:
-    """Compose a module note from its cached LLM body plus fresh deterministic parts.
+    """Compose a module note from its cache `entry` (LLM body + timestamp) plus fresh deterministic parts.
 
     Everything outside `body` is regenerated on every run, so links and file
     lists stay correct as the codebase moves without spending a single token.
     """
     parts = [
         _frontmatter(
-            {"type": "module", "module": module_title(module), "files": len(members), "updated": updated},
+            {"type": "module", "module": module_title(module), "files": len(members), "updated": entry.get("updated", "")},
             ["2brain", "2brain/module", f"project/{repo_name}"],
         ),
         "",
         f"# {module_title(module)}",
         "",
-        body.strip(),
+        entry.get("body", "").strip(),
         "",
         "## Connected modules",
     ]
@@ -502,24 +524,156 @@ def _render_index(
     return "\n".join(parts).rstrip() + "\n"
 
 
-def _prune(out_dir: Path, valid: set[str]) -> list[str]:
-    removed = []
-    for note in out_dir.glob("*.md"):
-        if note.name not in valid:
-            note.unlink()
-            removed.append(note.name)
-    return removed
+@dataclass(frozen=True)
+class ModuleSummary:
+    """What a module-tier run did. Dry runs fill `planned`; real runs fill `written`/`removed`."""
+
+    dry_run: bool
+    module_count: int
+    target: LlmTarget
+    page_count: int = 0
+    planned: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Tier:
+    """Everything one run derives from its inputs, shared by the write steps."""
+
+    repo_path: str
+    repo_name: str
+    grouped: dict[str, list[str]]
+    linked: dict[str, set[str]]
+    page_texts: dict[str, str]
+    purposes: dict[str, str]
+
+
+def _module_prompt(tier: _Tier, module: str) -> str:
+    """The LLM prompt for one module note: its files (with purposes) and the modules it links to."""
+    members = tier.grouped[module]
+    listed = members[:_MAX_FILES_IN_PROMPT]
+    file_lines = "\n".join(
+        f"- {rel}" + (f" — {tier.purposes.get(rel)}" if tier.purposes.get(rel) else "") for rel in listed
+    )
+    if len(members) > len(listed):
+        file_lines += f"\n- ... and {len(members) - len(listed)} more"
+    link_lines = "\n".join(f"- {module_title(m)}" for m in sorted(tier.linked.get(module, set()))) or "- (none)"
+    return _MODULE_PROMPT.format(module=module_title(module), files=file_lines, links=link_lines)
+
+
+def _stale_modules(
+    grouped: dict[str, list[str]],
+    cache: dict[str, dict[str, str]],
+    page_texts: dict[str, str],
+    force_all: bool,
+) -> list[str]:
+    """Modules whose note needs a new LLM body: forced, or their members' pages changed."""
+    return [
+        module
+        for module, members in sorted(grouped.items())
+        if force_all or cache.get(module, {}).get("digest") != _member_digest(members, page_texts)
+    ]
+
+
+def _report_dry_run(tier: _Tier, stale: list[str]) -> None:
+    """Print which module notes a real run would regenerate."""
+    for module in stale:
+        print(f"Modules  : would regenerate {page_name_for(module, tier.repo_name)}  ({module_title(module)})")
+    if not stale:
+        print("Modules  : nothing to regenerate (all module notes fresh)")
+
+
+def _write_bodies(
+    tier: _Tier, stale: list[str], cache: dict[str, dict[str, str]], target: LlmTarget
+) -> tuple[list[str], LlmTarget]:
+    """Ask the LLM for each stale module's body; return the note names and the last target used.
+
+    The cache is saved after every body, not once at the end: a run that dies at
+    module 25 of 30 must not throw away the 25 it already paid for.
+    """
+    written: list[str] = []
+    progress = Progress(len(stale), "Modules")
+    for module in stale:
+        members = tier.grouped[module]
+        text, target = call_llm(_module_prompt(tier, module), target)
+        cache[module] = {
+            "digest": _member_digest(members, tier.page_texts),
+            "body": text.strip(),
+            "updated": now_iso(),
+        }
+        _save_cache(tier.repo_path, cache)
+        written.append(page_name_for(module, tier.repo_name))
+        progress.step(f"{module_title(module)}  ({_count_label(len(members), 'file')})")
+    return written, target
+
+
+def _write_notes(tier: _Tier, out_dir: Path, cache: dict[str, dict[str, str]]) -> None:
+    """Re-render every module note, not just the regenerated ones.
+
+    Links and file lists are deterministic, so keeping them current across the
+    whole tier is free.
+    """
+    for module, members in tier.grouped.items():
+        note = _render_note(
+            module,
+            entry=cache.get(module, {}),
+            members=members,
+            purposes=tier.purposes,
+            linked=sorted(tier.linked.get(module, set())),
+            repo_name=tier.repo_name,
+            diagram=_mermaid_local(module, tier.linked, tier.grouped),
+        )
+        (out_dir / page_name_for(module, tier.repo_name)).write_text(note, encoding="utf-8")
+
+
+def _write_index(
+    tier: _Tier,
+    out_dir: Path,
+    cache: dict[str, dict[str, str]],
+    force_all: bool,
+    target: LlmTarget,
+) -> tuple[list[str], LlmTarget]:
+    """Write the hub note, asking the LLM for a new intro only when the module set changed.
+
+    Returns the index note name as a one-element list when it was regenerated
+    (else empty), plus the last target used.
+    """
+    repo_name = tier.repo_name
+    intro = cache.get("__index__", {}).get("body", "")
+    index_digest = _member_digest(sorted(tier.grouped), {m: "" for m in tier.grouped})
+    written: list[str] = []
+    if force_all or not intro or cache.get("__index__", {}).get("digest") != index_digest:
+        module_lines = "\n".join(f"- {module_title(m)} ({len(v)} files)" for m, v in sorted(tier.grouped.items()))
+        text, target = call_llm(_INDEX_PROMPT.format(repo=repo_name, modules=module_lines), target)
+        intro = text.strip()
+        cache["__index__"] = {"digest": index_digest, "body": intro, "updated": now_iso()}
+        written.append(index_name_for(repo_name))
+        print(f"Modules  : wrote {index_name_for(repo_name)}")
+    (out_dir / index_name_for(repo_name)).write_text(
+        _render_index(
+            repo_name,
+            intro=intro,
+            grouped=tier.grouped,
+            linked=tier.linked,
+            updated=cache.get("__index__", {}).get("updated", ""),
+            diagram=_mermaid_overview(tier.grouped, tier.linked),
+        ),
+        encoding="utf-8",
+    )
+    return written, target
 
 
 def generate(
     repo_path: str,
+    target: LlmTarget,
     *,
     grouped: dict[str, list[str]],
     adjacency: dict[str, set[str]],
     page_texts: dict[str, str],
     force_all: bool = False,
     dry_run: bool = False,
-) -> dict[str, object]:
+) -> ModuleSummary:
     """Generate/update the module tier and return a summary.
 
     `page_texts` maps repo-relative source paths to their generated per-file wiki
@@ -530,115 +684,47 @@ def generate(
         raise ValueError("no modules to document — the wiki produced no documentable files")
 
     repo_name = repo_display_name(repo_path)
-    linked = module_adjacency(grouped, adjacency)
-    purposes = {rel: file_purpose(text) for rel, text in page_texts.items()}
+    tier = _Tier(
+        repo_path=repo_path,
+        repo_name=repo_name,
+        grouped=grouped,
+        linked=module_adjacency(grouped, adjacency),
+        page_texts=page_texts,
+        purposes={rel: file_purpose(text) for rel, text in page_texts.items()},
+    )
     cache = _load_cache(repo_path)
-
-    stale = [
-        module
-        for module, members in sorted(grouped.items())
-        if force_all or cache.get(module, {}).get("digest") != _member_digest(members, page_texts)
-    ]
+    stale = _stale_modules(grouped, cache, page_texts, force_all)
 
     if dry_run:
-        for module in stale:
-            print(f"Modules  : would regenerate {page_name_for(module, repo_name)}  ({module_title(module)})")
-        if not stale:
-            print("Modules  : nothing to regenerate (all module notes fresh)")
-        return {
-            "artifact": str(_MODULES_SUBPATH),
-            "dry_run": True,
-            "planned": stale,
-            "module_count": len(grouped),
-        }
+        _report_dry_run(tier, stale)
+        return ModuleSummary(dry_run=True, module_count=len(grouped), target=target, planned=stale)
 
     out_dir = modules_dir(repo_path)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    written: list[str] = []
-    progress = Progress(len(stale), "Modules")
-    for module in stale:
-        members = grouped[module]
-        listed = members[:_MAX_FILES_IN_PROMPT]
-        file_lines = "\n".join(
-            f"- {rel}" + (f" — {purposes.get(rel)}" if purposes.get(rel) else "") for rel in listed
-        )
-        if len(members) > len(listed):
-            file_lines += f"\n- ... and {len(members) - len(listed)} more"
-        link_lines = "\n".join(f"- {module_title(m)}" for m in sorted(linked.get(module, set()))) or "- (none)"
-        body = call_llm(
-            _MODULE_PROMPT.format(module=module_title(module), files=file_lines, links=link_lines)
-        ).strip()
-        cache[module] = {"digest": _member_digest(members, page_texts), "body": body, "updated": now_iso()}
-        # Persist after every body, not once at the end: a run that dies at module
-        # 25 of 30 must not throw away the 25 it already paid for.
-        _save_cache(repo_path, cache)
-        written.append(page_name_for(module, repo_name))
-        progress.step(f"{module_title(module)}  ({_count_label(len(members), 'file')})")
-
-    # Re-render every note, not just the regenerated ones: links and file lists are
-    # deterministic, so keeping them current across the whole tier is free.
-    for module, members in grouped.items():
-        note = _render_note(
-            module,
-            body=cache.get(module, {}).get("body", ""),
-            members=members,
-            purposes=purposes,
-            linked=sorted(linked.get(module, set())),
-            repo_name=repo_name,
-            updated=cache.get(module, {}).get("updated", ""),
-            diagram=_mermaid_local(module, linked, grouped),
-        )
-        (out_dir / page_name_for(module, repo_name)).write_text(note, encoding="utf-8")
-
-    index_path = out_dir / index_name_for(repo_name)
-    intro = cache.get("__index__", {}).get("body", "")
-    index_digest = _member_digest(sorted(grouped), {m: "" for m in grouped})
-    if force_all or not intro or cache.get("__index__", {}).get("digest") != index_digest:
-        intro = call_llm(
-            _INDEX_PROMPT.format(
-                repo=repo_name,
-                modules="\n".join(f"- {module_title(m)} ({len(v)} files)" for m, v in sorted(grouped.items())),
-            )
-        ).strip()
-        cache["__index__"] = {"digest": index_digest, "body": intro, "updated": now_iso()}
-        written.append(index_name_for(repo_name))
-        print(f"Modules  : wrote {index_name_for(repo_name)}")
-    index_path.write_text(
-        _render_index(
-            repo_name,
-            intro=intro,
-            grouped=grouped,
-            linked=linked,
-            updated=cache.get("__index__", {}).get("updated", ""),
-            diagram=_mermaid_overview(grouped, linked),
-        ),
-        encoding="utf-8",
-    )
+    written, target = _write_bodies(tier, stale, cache, target)
+    _write_notes(tier, out_dir, cache)
+    index_written, target = _write_index(tier, out_dir, cache, force_all, target)
+    written.extend(index_written)
 
     valid = {page_name_for(m, repo_name) for m in grouped} | {index_name_for(repo_name)}
-    removed = _prune(out_dir, valid)
+    removed = prune_markdown(out_dir, valid)
     for name in removed:
         print(f"Modules  : pruned {name}")
     for key in set(cache) - set(grouped) - {"__index__"}:
         cache.pop(key, None)
     _save_cache(repo_path, cache)
 
-    return {
-        "artifact": str(_MODULES_SUBPATH),
-        "dry_run": False,
-        "written": written,
-        "removed": removed,
-        "module_count": len(grouped),
-        "page_count": len(valid),
-    }
+    return ModuleSummary(
+        dry_run=False,
+        module_count=len(grouped),
+        target=target,
+        page_count=len(valid),
+        written=written,
+        removed=removed,
+    )
 
 
 def mirror_to_vault(repo_path: str, vault_path: Path) -> Path:
     """Mirror the module tier into the vault under Projects/<repo>/Generated/Modules/."""
-    source = modules_dir(repo_path)
-    if not source.exists() or not any(source.glob("*.md")):
-        raise FileNotFoundError(f"module tier not generated yet: {source}")
-    project_root = vault_path / "Projects" / repo_display_name(repo_path)
-    (project_root / "Notes").mkdir(parents=True, exist_ok=True)
-    return mirror_markdown_tree(source, project_root / "Generated" / "Modules")
+    return mirror_layer(modules_dir(repo_path), repo_path, vault_path, "Modules", "module tier")

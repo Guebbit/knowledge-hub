@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from repo.scope import Scope
@@ -32,10 +33,10 @@ from repo.vault import repo_display_name
 from shared import config
 from shared.config import GENERATED_DIR_PREFIXES
 from shared.progress import Progress
-from shared.providers import call_llm
+from shared.providers import LlmTarget, call_llm
 from shared.utils import now_iso
 
-_LLM_WIKI_SUBPATH = Path(config.OUT_DIR) / "llm-wiki"
+_LLM_WIKI_SUBPATH = Path(config.LLM_WIKI_DIR)
 _OVERVIEW_FILENAME = "OVERVIEW.md"
 _FRONTMATTER_FENCE = "---"
 # Only these keys are written, and only these are trusted when read back. A page
@@ -43,7 +44,7 @@ _FRONTMATTER_FENCE = "---"
 # stale page from an older version rather than something to preserve.
 _FRONTMATTER_KEYS = ("source", "sha256", "generated_at", "model")
 # graph.json is graphify's own output, so it lives in the nested graphify dir.
-_GRAPH_JSON_SUBPATH = Path(config.GRAPHIFY_OUT) / "graph.json"
+_GRAPH_JSON_SUBPATH = Path(config.GRAPH_JSON)
 
 _NEIGHBOR_HOPS = 2
 _MAX_FILE_CHARS = 12000
@@ -218,54 +219,71 @@ def _edge_endpoints(edge: object) -> tuple[str, str] | None:
     return None
 
 
+def _read_graph_data(graph_path: Path) -> dict[str, object] | None:
+    """graph.json parsed as an object, or None when missing, corrupt, or not an object."""
+    if not graph_path.exists():
+        return None
+    try:
+        data = json.loads(graph_path.read_text(encoding="utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_nodes(raw_nodes: object) -> tuple[set[str], dict[str, str]]:
+    """(file paths, node id → file path) from the graph's node list.
+
+    Edges reference nodes by id, which is not the file path on symbol-level
+    graphs — the mapping lets endpoints be resolved back to files.
+    """
+    files: set[str] = set()
+    path_by_id: dict[str, str] = {}
+    if not isinstance(raw_nodes, list):
+        return files, path_by_id
+    for node in raw_nodes:
+        path = _node_path(node)
+        if not path:
+            continue
+        path = path.lstrip("./")
+        files.add(path)
+        node_id = _node_id(node)
+        if node_id:
+            path_by_id[node_id] = path
+    return files, path_by_id
+
+
+def _build_adjacency(raw_edges: object, path_by_id: dict[str, str]) -> dict[str, set[str]]:
+    """Undirected file → neighbor-files map from the graph's edge list."""
+    adjacency: dict[str, set[str]] = {}
+    if not isinstance(raw_edges, list):
+        return adjacency
+    for edge in raw_edges:
+        endpoints = _edge_endpoints(edge)
+        if not endpoints:
+            continue
+        src = path_by_id.get(endpoints[0], endpoints[0]).lstrip("./")
+        dst = path_by_id.get(endpoints[1], endpoints[1]).lstrip("./")
+        # Symbol-level graphs produce many intra-file edges; a file being its
+        # own neighbor adds nothing to a wiki page's Relationships section.
+        if src == dst:
+            continue
+        adjacency.setdefault(src, set()).add(dst)
+        adjacency.setdefault(dst, set()).add(src)
+    return adjacency
+
+
 def load_graph(repo_path: str) -> tuple[set[str], dict[str, set[str]]]:
     """Load graphify's graph.json → (file set, undirected adjacency map).
 
     Parses defensively: node/edge key names vary across graphify versions.
     Returns empty structures when the graph file is missing or unreadable.
     """
-    graph_path = Path(repo_path) / _GRAPH_JSON_SUBPATH
-    if not graph_path.exists():
+    data = _read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
+    if data is None:
         return set(), {}
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return set(), {}
-    if not isinstance(data, dict):
-        return set(), {}
-
-    files: set[str] = set()
-    # Edges reference nodes by id, which is not the file path on symbol-level
-    # graphs — keep the mapping so endpoints can be resolved back to files.
-    path_by_id: dict[str, str] = {}
-    raw_nodes = data.get("nodes") or data.get("files") or []
-    if isinstance(raw_nodes, list):
-        for node in raw_nodes:
-            path = _node_path(node)
-            if not path:
-                continue
-            path = path.lstrip("./")
-            files.add(path)
-            node_id = _node_id(node)
-            if node_id:
-                path_by_id[node_id] = path
-
-    adjacency: dict[str, set[str]] = {}
+    files, path_by_id = _read_nodes(data.get("nodes") or data.get("files") or [])
     raw_edges = data.get("edges") or data.get("links") or data.get("relations") or []
-    if isinstance(raw_edges, list):
-        for edge in raw_edges:
-            endpoints = _edge_endpoints(edge)
-            if not endpoints:
-                continue
-            src = path_by_id.get(endpoints[0], endpoints[0]).lstrip("./")
-            dst = path_by_id.get(endpoints[1], endpoints[1]).lstrip("./")
-            # Symbol-level graphs produce many intra-file edges; a file being its
-            # own neighbor adds nothing to a wiki page's Relationships section.
-            if src == dst:
-                continue
-            adjacency.setdefault(src, set()).add(dst)
-            adjacency.setdefault(dst, set()).add(src)
-    return files, adjacency
+    return files, _build_adjacency(raw_edges, path_by_id)
 
 
 def expand_neighbors(seeds: set[str], adjacency: dict[str, set[str]], hops: int = _NEIGHBOR_HOPS) -> set[str]:
@@ -334,30 +352,27 @@ def _read_truncated(path: Path) -> str:
     return text
 
 
-def _current_model() -> str:
-    """The provider:model that just answered.
-
-    Read after the call, never before: config.PROVIDER/MODEL are mutated in place
-    when providers.py falls back to the local preset (a missing API key, say), so
-    reading first would stamp pages with a model that did not write them.
-    """
-    return f"{config.PROVIDER}:{config.MODEL}"
+def _model_label(target: LlmTarget) -> str:
+    """The provider:model string stamped into a page's frontmatter."""
+    return f"{target.provider}:{target.model}"
 
 
-def _generate_page(repo: Path, rel_path: str, neighbors: set[str]) -> tuple[str, str]:
-    """Ask the LLM for one wiki page; return its Markdown body and the model used."""
+def _generate_page(repo: Path, rel_path: str, neighbors: set[str], target: LlmTarget) -> tuple[str, LlmTarget]:
+    """Ask the LLM for one wiki page; return its Markdown body and the target that answered."""
     neighbor_lines = "\n".join(f"- {n}" for n in sorted(neighbors)[:_MAX_NEIGHBORS_IN_PROMPT]) or "- (none)"
     prompt = _PAGE_PROMPT.format(
         rel_path=rel_path,
         neighbors=neighbor_lines,
         content=_read_truncated(repo / rel_path),
     )
-    body = call_llm(prompt).strip() + "\n"
-    return body, _current_model()
+    text, used = call_llm(prompt, target)
+    return text.strip() + "\n", used
 
 
-def _generate_overview(files: list[str], adjacency: dict[str, set[str]]) -> tuple[str, str]:
-    """Ask the LLM for the top-level overview page; return its body and the model used."""
+def _generate_overview(
+    files: list[str], adjacency: dict[str, set[str]], target: LlmTarget
+) -> tuple[str, LlmTarget]:
+    """Ask the LLM for the top-level overview page; return its body and the target that answered."""
     listed = files[:_MAX_OVERVIEW_FILES]
     file_lines = "\n".join(f"- {f}" for f in listed)
     if len(files) > _MAX_OVERVIEW_FILES:
@@ -365,8 +380,8 @@ def _generate_overview(files: list[str], adjacency: dict[str, set[str]]) -> tupl
     hubs = sorted(adjacency, key=lambda node: len(adjacency[node]), reverse=True)[:10]
     graph_summary = "\n".join(f"- {node} connects to {len(adjacency[node])} files" for node in hubs) or "- (no edges)"
     prompt = _OVERVIEW_PROMPT.format(files=file_lines, graph_summary=graph_summary)
-    body = call_llm(prompt).strip() + "\n"
-    return body, _current_model()
+    text, used = call_llm(prompt, target)
+    return text.strip() + "\n", used
 
 
 def _prune_stale_pages(repo_path: str, valid_pages: set[str]) -> list[str]:
@@ -407,14 +422,133 @@ def _page_is_fresh(repo_path: str, rel_path: str, content_hash: str) -> bool:
     return page_frontmatter(llm_wiki_dir(repo_path) / page_path_for(rel_path)).get("sha256") == content_hash
 
 
+@dataclass(frozen=True)
+class WikiSummary:
+    """What a wiki run did. Dry runs fill `planned`; real runs fill `written`/`removed`."""
+
+    dry_run: bool
+    page_count: int
+    # Handed to the module tier so it can group the documented set and lift the
+    # file-level dependency graph to module level.
+    candidates: list[str]
+    adjacency: dict[str, set[str]]
+    # The target that answered last — differs from the requested one after a
+    # credential fallback, and is what later layers should keep using.
+    target: LlmTarget
+    planned: list[str] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+
+
+def _documentable_candidates(repo: Path, graph_files: set[str], scope: Scope | None) -> list[str]:
+    """Sorted graph files worth documenting, or a ValueError saying why there are none."""
+    candidates = sorted(f for f in graph_files if is_documentable(repo, f, scope))
+    if candidates:
+        return candidates
+    if scope is not None and not scope.is_empty:
+        raise ValueError(
+            f"no documentable files left after applying the scope ({scope.describe()}) — "
+            f"widen it in {config.OUT_DIR}/../.2brainignore or re-run with --rescope"
+        )
+    raise ValueError("no documentable files found in the dependency graph")
+
+
+def _select_targets(
+    candidates: list[str],
+    page_candidates: list[str],
+    adjacency: dict[str, set[str]],
+    changed_files: set[str] | None,
+    force_all: bool,
+) -> set[str]:
+    """Files whose pages are worth checking: everything, or the changed set plus graph neighbors."""
+    if force_all or changed_files is None:
+        return set(page_candidates)
+    seeds = changed_files & set(candidates)
+    return expand_neighbors(seeds, adjacency) & set(page_candidates)
+
+
+def _plan_pages(repo: Path, targets: set[str], force_all: bool) -> list[tuple[str, str]]:
+    """(rel_path, content_hash) for each target whose page is missing or stale."""
+    plan: list[tuple[str, str]] = []
+    for rel_path in sorted(targets):
+        content_hash = _hash_bytes((repo / rel_path).read_bytes())
+        if not force_all and _page_is_fresh(str(repo), rel_path, content_hash):
+            continue
+        plan.append((rel_path, content_hash))
+    return plan
+
+
+def _write_pages(
+    repo: Path,
+    out_dir: Path,
+    plan: list[tuple[str, str]],
+    adjacency: dict[str, set[str]],
+    target: LlmTarget,
+) -> tuple[list[str], LlmTarget]:
+    """Generate and write each planned page; return the page paths and the last target used.
+
+    Each page is written with its own provenance the moment its LLM call returns,
+    so a run interrupted at page 300 of 430 keeps all 300 with nothing else
+    needing to be flushed in step to prove it.
+    """
+    written: list[str] = []
+    progress = Progress(len(plan), "LLM Wiki")
+    for rel_path, content_hash in plan:
+        body, target = _generate_page(repo, rel_path, adjacency.get(rel_path, set()), target)
+        page_rel = page_path_for(rel_path)
+        page_file = out_dir / page_rel
+        page_file.parent.mkdir(parents=True, exist_ok=True)
+        page_file.write_text(
+            render_frontmatter(
+                {
+                    "source": rel_path,
+                    "sha256": content_hash,
+                    "generated_at": now_iso(),
+                    "model": _model_label(target),
+                }
+            )
+            + body,
+            encoding="utf-8",
+        )
+        written.append(page_rel)
+        progress.step(rel_path)
+    return written, target
+
+
+def _write_overview(
+    overview_path: Path, candidates: list[str], adjacency: dict[str, set[str]], target: LlmTarget
+) -> LlmTarget:
+    """Write OVERVIEW.md and return the target that answered.
+
+    No `source`/`sha256`: the overview summarises the whole documented set
+    rather than one file, so there is nothing to hash it against.
+    """
+    body, target = _generate_overview(candidates, adjacency, target)
+    overview_path.write_text(
+        render_frontmatter({"generated_at": now_iso(), "model": _model_label(target)}) + body,
+        encoding="utf-8",
+    )
+    print(f"LLM Wiki : wrote {_OVERVIEW_FILENAME}")
+    return target
+
+
+def _report_dry_run(plan: list[tuple[str, str]]) -> None:
+    """Print which pages a real run would regenerate."""
+    for rel_path, _ in plan:
+        print(f"LLM Wiki : would regenerate {page_path_for(rel_path)}  ({rel_path})")
+    if not plan:
+        print("LLM Wiki : nothing to regenerate (all pages fresh)")
+
+
 def generate(
     repo_path: str,
+    target: LlmTarget,
     *,
     changed_files: set[str] | None,
     force_all: bool = False,
     dry_run: bool = False,
     scope: Scope | None = None,
-) -> dict[str, object]:
+) -> WikiSummary:
     """Generate/update the wiki incrementally and return a summary.
 
     changed_files=None means "no usable baseline" → consider every graph file
@@ -428,79 +562,33 @@ def generate(
         )
     graph_files.update(adjacency)
 
-    candidates = sorted(f for f in graph_files if is_documentable(repo, f, scope))
-    if not candidates:
-        if scope is not None and not scope.is_empty:
-            raise ValueError(
-                f"no documentable files left after applying the scope ({scope.describe()}) — "
-                f"widen it in {config.OUT_DIR}/../.2brainignore or re-run with --rescope"
-            )
-        raise ValueError("no documentable files found in the dependency graph")
-
+    candidates = _documentable_candidates(repo, graph_files, scope)
     # Prose files are documented as themselves: they stay in `candidates` (so the
     # module tier still counts them and index.py still indexes them) but never
     # become a page, so they are subtracted here rather than above.
     page_candidates = [f for f in candidates if not is_prose(f)]
-
-    if force_all or changed_files is None:
-        targets = set(page_candidates)
-    else:
-        seeds = changed_files & set(candidates)
-        targets = expand_neighbors(seeds, adjacency) & set(page_candidates)
-
-    plan: list[tuple[str, str]] = []  # (rel_path, content_hash)
-    for rel_path in sorted(targets):
-        content_hash = _hash_bytes((repo / rel_path).read_bytes())
-        if not force_all and _page_is_fresh(repo_path, rel_path, content_hash):
-            continue
-        plan.append((rel_path, content_hash))
+    targets = _select_targets(candidates, page_candidates, adjacency, changed_files, force_all)
+    plan = _plan_pages(repo, targets, force_all)
 
     # Built from page_candidates, so a file that used to get a page and no longer
     # does (prose, or newly emptied) has its stale page pruned below.
     valid_pages = {page_path_for(f) for f in page_candidates}
 
     if dry_run:
-        for rel_path, _ in plan:
-            print(f"LLM Wiki : would regenerate {page_path_for(rel_path)}  ({rel_path})")
-        if not plan:
-            print("LLM Wiki : nothing to regenerate (all pages fresh)")
-        return {
-            "artifact": str(_LLM_WIKI_SUBPATH),
-            "dry_run": True,
-            "planned": [rel for rel, _ in plan],
-            "page_count": len(valid_pages),
-            "candidates": candidates,
-            "adjacency": adjacency,
-        }
+        _report_dry_run(plan)
+        return WikiSummary(
+            dry_run=True,
+            page_count=len(valid_pages),
+            candidates=candidates,
+            adjacency=adjacency,
+            target=target,
+            planned=[rel for rel, _ in plan],
+        )
 
     out_dir = llm_wiki_dir(repo_path)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    written: list[str] = []
-    progress = Progress(len(plan), "LLM Wiki")
-    for rel_path, content_hash in plan:
-        neighbors = adjacency.get(rel_path, set())
-        body, model = _generate_page(repo, rel_path, neighbors)
-        page_rel = page_path_for(rel_path)
-        page_file = out_dir / page_rel
-        page_file.parent.mkdir(parents=True, exist_ok=True)
-        # The page carries its own provenance, so it is complete the moment it
-        # lands: a run interrupted at page 300 of 430 keeps all 300, with nothing
-        # else needing to be flushed in step to prove it.
-        page_file.write_text(
-            render_frontmatter(
-                {
-                    "source": rel_path,
-                    "sha256": content_hash,
-                    "generated_at": now_iso(),
-                    "model": model,
-                }
-            )
-            + body,
-            encoding="utf-8",
-        )
-        written.append(page_rel)
-        progress.step(rel_path)
+    written, target = _write_pages(repo, out_dir, plan, adjacency, target)
 
     removed = _prune_stale_pages(repo_path, valid_pages)
     for name in removed:
@@ -508,30 +596,19 @@ def generate(
 
     overview_path = out_dir / _OVERVIEW_FILENAME
     if written or removed or not overview_path.exists():
-        overview_body, overview_model = _generate_overview(candidates, adjacency)
-        # No `source`/`sha256`: the overview summarises the whole documented set
-        # rather than one file, so there is nothing to hash it against. It is
-        # rewritten whenever any page changed, which is the condition above.
-        overview_path.write_text(
-            render_frontmatter({"generated_at": now_iso(), "model": overview_model}) + overview_body,
-            encoding="utf-8",
-        )
-        print(f"LLM Wiki : wrote {_OVERVIEW_FILENAME}")
-
+        target = _write_overview(overview_path, candidates, adjacency, target)
     if not written and not removed:
         print("LLM Wiki : nothing to regenerate (all pages fresh)")
 
-    return {
-        "artifact": str(_LLM_WIKI_SUBPATH),
-        "dry_run": False,
-        "written": written,
-        "removed": removed,
-        "page_count": len(list(out_dir.rglob("*.md"))) - (1 if overview_path.exists() else 0),
-        # Handed to the module tier so it can group the documented set and lift
-        # the file-level dependency graph to module level.
-        "candidates": candidates,
-        "adjacency": adjacency,
-    }
+    return WikiSummary(
+        dry_run=False,
+        page_count=len(list(out_dir.rglob("*.md"))) - (1 if overview_path.exists() else 0),
+        candidates=candidates,
+        adjacency=adjacency,
+        target=target,
+        written=written,
+        removed=removed,
+    )
 
 
 def read_pages(repo_path: str, candidates: list[str]) -> dict[str, str]:

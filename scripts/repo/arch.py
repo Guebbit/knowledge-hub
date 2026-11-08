@@ -41,15 +41,17 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from repo import llm_wiki as repo_llm_wiki
 from repo import scope as repo_scope
-from repo.vault import mirror_markdown_tree, repo_display_name
+from repo.vault import mirror_layer, prune_markdown, repo_display_name
 from shared import config
 from shared.progress import format_duration
+from shared.providers import LlmTarget
 
-_ARCH_SUBPATH = Path(config.OUT_DIR) / "arch"
+_ARCH_SUBPATH = Path(config.ARCH_DIR)
 _CODEBOARDING_SUBPATH = Path(".codeboarding")
 # CodeBoarding's incremental baseline.
 _BASELINE_FILENAME = "analysis.json"
@@ -160,7 +162,7 @@ def _count_candidate_files(repo_path: str) -> int:
     CodeBoarding does its own static analysis over the whole repo rather than
     reading this exact set, so this is a proxy, not what it will actually
     read. Good enough for a rough estimate: the recorded rate (real seconds
-    spent / this same count, see repo.py's _arch) self-corrects next run
+    spent / this same count, see repo/commands.py's run_arch) self-corrects next run
     regardless of how good the proxy is.
     """
     try:
@@ -185,6 +187,84 @@ def _print_estimate(file_count: int, prior_rate: float | None) -> float:
     return estimate
 
 
+def _require_key(var: str, provider: str) -> str:
+    """The value of env var `var`, or a ValueError telling the user how to fix its absence."""
+    key = os.getenv(var)
+    if not key:
+        raise ValueError(
+            f"{var} not set — required for an {provider} preset with '2brain arch'. "
+            "Add it to .env, or use a local preset: 2brain arch <repo> --preset fast"
+        )
+    return key
+
+
+def _provider_credentials(provider: str) -> dict[str, str]:
+    """The env vars that select and authenticate `provider` for CodeBoarding.
+
+    Raises ValueError for providers CodeBoarding cannot use (with actionable text).
+    """
+    if provider == "ollama":
+        # config.OLLAMA_URL is already stripped of the trailing /v1 that graphify
+        # needs; CodeBoarding wants the bare base URL (e.g. http://ollama:11434).
+        return {"OLLAMA_BASE_URL": config.OLLAMA_URL}
+    if provider == "openai":
+        creds = {"OPENAI_API_KEY": _require_key("OPENAI_API_KEY", "openai")}
+        base_url = os.getenv("OPENAI_BASE_URL")
+        if base_url:
+            creds["OPENAI_BASE_URL"] = base_url
+        return creds
+    if provider == "anthropic":
+        return {"ANTHROPIC_API_KEY": _require_key("ANTHROPIC_API_KEY", "anthropic")}
+    if provider == "claude-code":
+        # graphify/wiki can route through the `claude` CLI subscription, but
+        # CodeBoarding has no claude-cli backend — it needs a real API credential.
+        raise ValueError(
+            "provider 'claude-code' is not supported by '2brain arch' — CodeBoarding has no "
+            "CLI/subscription backend. Use a preset that points at ollama, openai, or anthropic, "
+            "e.g. 2brain arch <repo> --preset fast (or set REPO_PRESET_ARCH)."
+        )
+    raise ValueError(f"provider '{provider}' has no CodeBoarding mapping — supported: ollama, openai, anthropic")
+
+
+def _timeout_env() -> dict[str, str]:
+    """Agent-invocation timeouts, when REPO_ARCH_AGENT_TIMEOUT is set.
+
+    CodeBoarding hardcodes its agent-invocation timeout (300s first attempt,
+    600s on retry) with no native override — see Dockerfile.scripts for the
+    build-time patch that makes it read these two env vars instead. A slow
+    local model needs more headroom than that; since retries restart the same
+    reasoning chain from scratch, one generous attempt beats five short ones.
+    """
+    agent_timeout = os.getenv("REPO_ARCH_AGENT_TIMEOUT")
+    if not agent_timeout:
+        return {}
+    return {
+        "CODEBOARDING_AGENT_TIMEOUT_FIRST": agent_timeout,
+        "CODEBOARDING_AGENT_TIMEOUT_RETRY": agent_timeout,
+    }
+
+
+def _window_env(provider: str) -> dict[str, str]:
+    """Context-window budget (see patches/codeboarding/context_budget.py).
+
+    CodeBoarding asks Ollama for the model's context length and gets the
+    *architectural* max (262k for a Qwen-class model), not the window the server
+    actually runs (OLLAMA_NUM_CTX) — and it never budgets against either. Its
+    tool loop keeps appending file reads until the prompt overflows; Ollama then
+    silently drops the oldest tokens (the task itself) and the turn fails, which
+    CodeBoarding retries from scratch up to 5×. Tell it the real window so the
+    patched agent stops reading before the overflow and reads in chunks sized
+    for it.
+    """
+    window = _context_window(provider)
+    if not window:
+        return {}
+    return {
+        "CODEBOARDING_CONTEXT_WINDOW": str(window),
+        "CODEBOARDING_READ_FILE_LINES": str(_read_chunk_lines(window)),
+    }
+
+
 def _provider_env(provider: str, model: str) -> dict[str, str]:
     """Build a child-process env exposing only the selected provider's credentials.
 
@@ -197,70 +277,15 @@ def _provider_env(provider: str, model: str) -> dict[str, str]:
     env["CODEBOARDING_TELEMETRY"] = "false"
     env["DO_NOT_TRACK"] = "1"
 
-    if provider == "ollama":
-        # config.OLLAMA_URL is already stripped of the trailing /v1 that graphify
-        # needs; CodeBoarding wants the bare base URL (e.g. http://ollama:11434).
-        env["OLLAMA_BASE_URL"] = config.OLLAMA_URL
-    elif provider == "openai":
-        key = os.getenv("OPENAI_API_KEY")
-        if not key:
-            raise ValueError(
-                "OPENAI_API_KEY not set — required for an openai preset with '2brain arch'. "
-                "Add it to .env, or use a local preset: 2brain arch <repo> --preset fast"
-            )
-        env["OPENAI_API_KEY"] = key
-        base_url = os.getenv("OPENAI_BASE_URL")
-        if base_url:
-            env["OPENAI_BASE_URL"] = base_url
-    elif provider == "anthropic":
-        key = os.getenv("ANTHROPIC_API_KEY")
-        if not key:
-            raise ValueError(
-                "ANTHROPIC_API_KEY not set — required for an anthropic preset with '2brain arch'. "
-                "Add it to .env, or use a local preset: 2brain arch <repo> --preset fast"
-            )
-        env["ANTHROPIC_API_KEY"] = key
-    elif provider == "claude-code":
-        # graphify/wiki can route through the `claude` CLI subscription, but
-        # CodeBoarding has no claude-cli backend — it needs a real API credential.
-        raise ValueError(
-            "provider 'claude-code' is not supported by '2brain arch' — CodeBoarding has no "
-            "CLI/subscription backend. Use a preset that points at ollama, openai, or anthropic, "
-            "e.g. 2brain arch <repo> --preset fast (or set REPO_PRESET_ARCH)."
-        )
-    else:
-        raise ValueError(
-            f"provider '{provider}' has no CodeBoarding mapping — supported: ollama, openai, anthropic"
-        )
+    env.update(_provider_credentials(provider))
 
     # CodeBoarding uses one model for the agent and one for parsing; point both at
     # the resolved preset model so the whole run uses a single, predictable model.
     env["AGENT_MODEL"] = model
     env["PARSING_MODEL"] = model
 
-    # CodeBoarding hardcodes its agent-invocation timeout (300s first attempt,
-    # 600s on retry) with no native override — see Dockerfile.scripts for the
-    # build-time patch that makes it read these two env vars instead. A slow
-    # local model needs more headroom than that; since retries restart the same
-    # reasoning chain from scratch, one generous attempt beats five short ones.
-    agent_timeout = os.getenv("REPO_ARCH_AGENT_TIMEOUT")
-    if agent_timeout:
-        env["CODEBOARDING_AGENT_TIMEOUT_FIRST"] = agent_timeout
-        env["CODEBOARDING_AGENT_TIMEOUT_RETRY"] = agent_timeout
-
-    # Context-window budget (see patches/codeboarding/context_budget.py). CodeBoarding
-    # asks Ollama for the model's context length and gets the *architectural* max
-    # (262k for a Qwen-class model), not the window the server actually runs
-    # (OLLAMA_NUM_CTX) — and it never budgets against either. Its tool loop keeps
-    # appending file reads until the prompt overflows; Ollama then silently drops
-    # the oldest tokens (the task itself) and the turn fails, which CodeBoarding
-    # retries from scratch up to 5×. Tell it the real window so the patched agent
-    # stops reading before the overflow and reads in chunks sized for it.
-    window = _context_window(provider)
-    if window:
-        env["CODEBOARDING_CONTEXT_WINDOW"] = str(window)
-        env["CODEBOARDING_READ_FILE_LINES"] = str(_read_chunk_lines(window))
-
+    env.update(_timeout_env())
+    env.update(_window_env(provider))
     return env
 
 
@@ -372,6 +397,15 @@ def _parse_step(line: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _print_step_progress(steps: int, start: float, estimated_seconds: float | None) -> None:
+    """Print our own "N steps done" line, with a time-left estimate while the run is within it."""
+    elapsed = time.monotonic() - start
+    eta = ""
+    if estimated_seconds and estimated_seconds > elapsed:
+        eta = f" · ~{format_duration(estimated_seconds - elapsed)} left"
+    print(f"Arch     : {steps} steps done · {format_duration(elapsed)} elapsed{eta}", flush=True)
+
+
 def _run_codeboarding_once(
     cmd: list[str], repo_path: str, env: dict[str, str], *, estimated_seconds: float | None = None
 ) -> tuple[int, str]:
@@ -391,14 +425,11 @@ def _run_codeboarding_once(
     for line in proc.stdout:
         print(line, end="")
         lines.append(line)
-        if _parse_step(line):
-            steps += 1
-            if steps % _PROGRESS_PRINT_EVERY == 0:
-                elapsed = time.monotonic() - start
-                eta = ""
-                if estimated_seconds and estimated_seconds > elapsed:
-                    eta = f" · ~{format_duration(estimated_seconds - elapsed)} left"
-                print(f"Arch     : {steps} steps done · {format_duration(elapsed)} elapsed{eta}", flush=True)
+        if not _parse_step(line):
+            continue
+        steps += 1
+        if steps % _PROGRESS_PRINT_EVERY == 0:
+            _print_step_progress(steps, start, estimated_seconds)
     return proc.wait(), "".join(lines)
 
 
@@ -514,52 +545,63 @@ def _mirror_pages(repo_path: str) -> tuple[list[str], list[str]]:
         )
         written.append(page.name)
 
-    removed: list[str] = []
-    for existing in out_dir.glob("*.md"):
-        if existing.name not in source_names:
-            existing.unlink()
-            removed.append(existing.name)
-    return written, removed
+    return written, prune_markdown(out_dir, source_names)
+
+
+@dataclass(frozen=True)
+class ArchSummary:
+    """What an arch run did. Dry runs fill `estimated_seconds`; real runs fill the rest."""
+
+    dry_run: bool
+    mode: str
+    file_count: int
+    estimated_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+    page_count: int = 0
+    written: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+
+
+def _dry_run_summary(incremental: bool, force_all: bool, file_count: int, prior_rate: float | None) -> ArchSummary:
+    """Report which mode a real run would pick and why, without calling the LLM."""
+    mode = "incremental" if incremental else "full"
+    reason = "baseline present" if incremental else ("--force-all" if force_all else "no baseline yet")
+    print(f"Arch     : would run codeboarding {mode} ({reason}) — no LLM calls made")
+    estimate = _print_estimate(file_count, prior_rate)
+    return ArchSummary(dry_run=True, mode=mode, file_count=file_count, estimated_seconds=estimate)
 
 
 def generate(
     repo_path: str,
+    target: LlmTarget,
     *,
-    provider: str,
-    model: str,
     force_all: bool = False,
     dry_run: bool = False,
     prior_rate: float | None = None,
-) -> dict[str, object]:
+) -> ArchSummary:
     """Generate/update the architecture layer and return a summary.
 
     Uses CodeBoarding's incremental mode when a baseline exists (cheap), falling
     back to a full analysis otherwise or when force_all is set. `prior_rate`
-    (seconds/file from the last recorded run, see repo.py's _arch_rate) drives
+    (seconds/file from the last recorded run, see repo/state.py's arch_rate) drives
     the up-front duration estimate; None falls back to a conservative default.
     """
     incremental = _has_baseline(repo_path) and not force_all
     file_count = _count_candidate_files(repo_path)
 
     if dry_run:
-        mode = "incremental" if incremental else "full"
-        reason = (
-            "baseline present" if incremental
-            else ("--force-all" if force_all else "no baseline yet")
-        )
-        print(f"Arch     : would run codeboarding {mode} ({reason}) — no LLM calls made")
-        estimate = _print_estimate(file_count, prior_rate)
-        return {
-            "artifact": str(_ARCH_SUBPATH), "dry_run": True, "mode": mode,
-            "file_count": file_count, "estimated_seconds": estimate,
-        }
+        return _dry_run_summary(incremental, force_all, file_count, prior_rate)
 
     estimate = _print_estimate(file_count, prior_rate)
     start = time.monotonic()
     # May run "full" even when incremental was requested — see _run_codeboarding's
     # stale-baseline fallback — so the summary reflects what actually ran.
     mode = _run_codeboarding(
-        repo_path, provider=provider, model=model, incremental=incremental, estimated_seconds=estimate
+        repo_path,
+        provider=target.provider,
+        model=target.model,
+        incremental=incremental,
+        estimated_seconds=estimate,
     )
     elapsed = time.monotonic() - start
 
@@ -574,22 +616,18 @@ def generate(
     for name in removed:
         print(f"Arch     : pruned {_ARCH_SUBPATH}/{name}")
 
-    return {
-        "artifact": str(_ARCH_SUBPATH),
-        "dry_run": False,
-        "mode": mode,
-        "written": written,
-        "removed": removed,
-        "page_count": len(written),
-        "file_count": file_count,
-        "elapsed_seconds": round(elapsed, 1),
-    }
+    return ArchSummary(
+        dry_run=False,
+        mode=mode,
+        file_count=file_count,
+        estimated_seconds=estimate,
+        elapsed_seconds=round(elapsed, 1),
+        page_count=len(written),
+        written=written,
+        removed=removed,
+    )
 
 
 def mirror_to_vault(repo_path: str, vault_path: Path) -> Path:
     """Mirror <OUT_DIR>/arch into the Obsidian vault under Projects/<repo>/Generated/Architecture/."""
-    source = arch_dir(repo_path)
-    if not source.exists() or not any(source.glob("*.md")):
-        raise FileNotFoundError(f"architecture layer not generated yet: {source}")
-    project_root = vault_path / "Projects" / repo_display_name(repo_path)
-    return mirror_markdown_tree(source, project_root / "Generated" / "Architecture")
+    return mirror_layer(arch_dir(repo_path), repo_path, vault_path, "Architecture", "architecture layer")

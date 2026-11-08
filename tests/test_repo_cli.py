@@ -1,18 +1,16 @@
-"""scripts/repo.py: graph-size gating for the optional cluster-only/GRAPH_REPORT.md pass.
-
-Loaded via importlib rather than `import repo` because the top-level CLI
-script shares its name with the `repo/` package (scripts/repo.py vs
-scripts/repo/__init__.py) — plain `import repo` resolves to the package.
-"""
+"""Graph gating, state-file readers, layer building and git-status parsing (repo/graphify, state, layers)."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from repo import git, graphify, layers
+from repo import state as repo_state
+from shared.providers import LlmTarget
 
 
 def _git_commit(path: Path) -> str:
@@ -27,17 +25,6 @@ def _git_commit(path: Path) -> str:
         ["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True, check=True
     ).stdout.strip()
 
-_REPO_PY = Path(__file__).resolve().parent.parent / "scripts" / "repo.py"
-
-
-@pytest.fixture(scope="module")
-def repo_cli():
-    spec = importlib.util.spec_from_file_location("repo_cli_under_test", _REPO_PY)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def _write_graph(path: Path, node_count: int) -> None:
     graphify_out = path / ".2brain" / "graphify-out"
     graphify_out.mkdir(parents=True, exist_ok=True)
@@ -45,26 +32,26 @@ def _write_graph(path: Path, node_count: int) -> None:
 
 
 class TestGraphNodeCount:
-    def test_reads_node_count_from_graph_json(self, repo_cli, tmp_path):
+    def test_reads_node_count_from_graph_json(self, tmp_path):
         _write_graph(tmp_path, 724)
-        assert repo_cli._graph_node_count(str(tmp_path)) == 724
+        assert graphify.graph_node_count(str(tmp_path)) == 724
 
-    def test_missing_graph_json_is_zero(self, repo_cli, tmp_path):
-        assert repo_cli._graph_node_count(str(tmp_path)) == 0
+    def test_missing_graph_json_is_zero(self, tmp_path):
+        assert graphify.graph_node_count(str(tmp_path)) == 0
 
-    def test_invalid_json_is_zero(self, repo_cli, tmp_path):
+    def test_invalid_json_is_zero(self, tmp_path):
         graphify_out = tmp_path / ".2brain" / "graphify-out"
         graphify_out.mkdir(parents=True)
         (graphify_out / "graph.json").write_text("not json")
-        assert repo_cli._graph_node_count(str(tmp_path)) == 0
+        assert graphify.graph_node_count(str(tmp_path)) == 0
 
 
 class TestGraphReportIsOptional:
-    def test_graph_report_is_not_a_required_pipeline_artifact(self, repo_cli):
-        assert all("GRAPH_REPORT" not in str(p) for p in repo_cli._REQUIRED_PIPELINE_ARTIFACTS)
+    def test_graph_report_is_not_a_required_pipeline_artifact(self):
+        assert all("GRAPH_REPORT" not in str(p) for p in layers._REQUIRED_PIPELINE_ARTIFACTS)
 
-    def test_execution_md_is_still_required(self, repo_cli):
-        assert any(str(p).endswith("EXECUTION.md") for p in repo_cli._REQUIRED_PIPELINE_ARTIFACTS)
+    def test_execution_md_is_still_required(self):
+        assert any(str(p).endswith("EXECUTION.md") for p in layers._REQUIRED_PIPELINE_ARTIFACTS)
 
 
 class TestStateLayerRefresh:
@@ -75,8 +62,8 @@ class TestStateLayerRefresh:
     """
 
     @pytest.fixture
-    def state_repo(self, repo_cli, tmp_path, monkeypatch):
-        monkeypatch.setattr(repo_cli, "_in_git_repo", lambda _: True)
+    def state_repo(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(git, "in_repo", lambda _: True)
         state = tmp_path / ".2brain" / ".2brain-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(json.dumps({
@@ -87,17 +74,17 @@ class TestStateLayerRefresh:
         }))
         return state
 
-    def test_head_stays_pinned_while_layers_refresh(self, repo_cli, tmp_path, state_repo):
-        repo_cli._refresh_state_layers(str(tmp_path), pipeline={"index": {"chunk_count": 585}}, head="0bafcf31")
+    def test_head_stays_pinned_while_layers_refresh(self, tmp_path, state_repo):
+        repo_state.refresh_state_layers(str(tmp_path), pipeline={"index": {"chunk_count": 585}}, head="0bafcf31")
 
         written = json.loads(state_repo.read_text())
         assert written["head"] == "0bafcf31", "the graph baseline must not move"
         assert written["layers"]["index"]["chunk_count"] == 585
 
-    def test_empty_head_writes_nothing(self, repo_cli, tmp_path, monkeypatch):
-        monkeypatch.setattr(repo_cli, "_in_git_repo", lambda _: True)
+    def test_empty_head_writes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(git, "in_repo", lambda _: True)
 
-        repo_cli._refresh_state_layers(str(tmp_path), pipeline={"index": {}}, head="")
+        repo_state.refresh_state_layers(str(tmp_path), pipeline={"index": {}}, head="")
 
         assert not (tmp_path / ".2brain" / ".2brain-state.json").exists(), (
             "writing a baseline here would silently move it to HEAD"
@@ -105,28 +92,28 @@ class TestStateLayerRefresh:
 
 
 class TestBaselineHead:
-    """_baseline_head reads the pinned graph commit without _read_state()'s chatter.
+    """_baseline_head reads the pinned graph commit without read_state()'s chatter.
 
     Callers (_wiki, _arch, _all) read it once and pass the same value to both
-    _build_layers (stamping) and _refresh_state_layers (pinning) — see C1.
+    build_layers (stamping) and refresh_state_layers (pinning) — see C1.
     """
 
-    def test_missing_state_is_empty(self, repo_cli, tmp_path):
-        assert repo_cli._baseline_head(str(tmp_path)) == ""
+    def test_missing_state_is_empty(self, tmp_path):
+        assert repo_state.baseline_head(str(tmp_path)) == ""
 
-    def test_corrupt_state_is_empty(self, repo_cli, tmp_path):
+    def test_corrupt_state_is_empty(self, tmp_path):
         state = tmp_path / ".2brain" / ".2brain-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text("{not json")
 
-        assert repo_cli._baseline_head(str(tmp_path)) == ""
+        assert repo_state.baseline_head(str(tmp_path)) == ""
 
-    def test_reads_the_recorded_head(self, repo_cli, tmp_path):
+    def test_reads_the_recorded_head(self, tmp_path):
         state = tmp_path / ".2brain" / ".2brain-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(json.dumps({"head": "ad8d8602"}))
 
-        assert repo_cli._baseline_head(str(tmp_path)) == "ad8d8602"
+        assert repo_state.baseline_head(str(tmp_path)) == "ad8d8602"
 
 
 class TestArchRate:
@@ -134,38 +121,38 @@ class TestArchRate:
     state, never inventing one from a missing or malformed record.
     """
 
-    def test_missing_state_is_none(self, repo_cli, tmp_path):
-        assert repo_cli._arch_rate(str(tmp_path)) is None
+    def test_missing_state_is_none(self, tmp_path):
+        assert repo_state.arch_rate(str(tmp_path)) is None
 
-    def test_no_arch_layer_recorded_yet_is_none(self, repo_cli, tmp_path):
+    def test_no_arch_layer_recorded_yet_is_none(self, tmp_path):
         state = tmp_path / ".2brain" / ".2brain-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(json.dumps({"head": "abc", "layers": {"index": {}}}))
 
-        assert repo_cli._arch_rate(str(tmp_path)) is None
+        assert repo_state.arch_rate(str(tmp_path)) is None
 
-    def test_reads_the_recorded_rate(self, repo_cli, tmp_path):
+    def test_reads_the_recorded_rate(self, tmp_path):
         state = tmp_path / ".2brain" / ".2brain-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text(json.dumps({"head": "abc", "layers": {"arch": {"seconds_per_file": 4.5}}}))
 
-        assert repo_cli._arch_rate(str(tmp_path)) == 4.5
+        assert repo_state.arch_rate(str(tmp_path)) == 4.5
 
-    def test_corrupt_state_is_none(self, repo_cli, tmp_path):
+    def test_corrupt_state_is_none(self, tmp_path):
         state = tmp_path / ".2brain" / ".2brain-state.json"
         state.parent.mkdir(parents=True, exist_ok=True)
         state.write_text("{not json")
 
-        assert repo_cli._arch_rate(str(tmp_path)) is None
+        assert repo_state.arch_rate(str(tmp_path)) is None
 
 
 class TestBuildLayersHeadIsExplicit:
-    """C1: _build_layers no longer resolves HEAD itself — every artifact it
+    """C1: build_layers no longer resolves HEAD itself — every artifact it
     writes must stamp exactly the head the caller passes, even when the real
     git HEAD has since moved on (e.g. an unrelated commit mid-run).
     """
 
-    def test_stamps_the_explicit_head_not_live_git_head(self, repo_cli, tmp_path):
+    def test_stamps_the_explicit_head_not_live_git_head(self, tmp_path):
         live_head = _git_commit(tmp_path)
         fake_head = "deadbeef"
         assert fake_head != live_head
@@ -174,8 +161,8 @@ class TestBuildLayersHeadIsExplicit:
         out.mkdir()
         (out / "EXECUTION.md").write_text("# Execution Knowledge\n")
 
-        repo_cli._build_layers(
-            str(tmp_path), provider="ollama", model="qwen3:8b", mode="extract", ai_target="neutral", head=fake_head
+        layers.build_layers(
+            str(tmp_path), LlmTarget("ollama", "qwen3:8b"), mode="extract", ai_target="neutral", head=fake_head
         )
 
         context = (out / "REPO_CONTEXT.md").read_text()
@@ -203,8 +190,8 @@ class TestGraphFreshnessAdviceRewrite:
     rewrite on our side rather than a patch to graphify itself.
     """
 
-    def test_rewrites_freshness_and_query_advice(self, repo_cli):
-        rewritten = repo_cli._rewrite_graph_freshness_advice(_FRESHNESS_FIXTURE, "/repo")
+    def test_rewrites_freshness_and_query_advice(self):
+        rewritten = graphify.rewrite_graph_freshness_advice(_FRESHNESS_FIXTURE, "/repo")
 
         assert "git rev-parse HEAD" not in rewritten
         assert "graphify update ." not in rewritten
@@ -213,9 +200,9 @@ class TestGraphFreshnessAdviceRewrite:
         assert "2brain /repo" in rewritten
         assert "2brain query /repo" in rewritten
 
-    def test_report_without_the_heading_is_unchanged(self, repo_cli):
+    def test_report_without_the_heading_is_unchanged(self):
         text = "# Graph Report\n\n## Summary\n\n- 5 nodes\n"
-        assert repo_cli._rewrite_graph_freshness_advice(text, "/repo") == text
+        assert graphify.rewrite_graph_freshness_advice(text, "/repo") == text
 
 
 class TestReindexRegeneratesExecution:
@@ -223,7 +210,7 @@ class TestReindexRegeneratesExecution:
     need a full `2brain graph` run to pick up an EXECUTION.md fix.
     """
 
-    def test_reindex_rewrites_execution_md_from_current_repo_metadata(self, repo_cli, tmp_path):
+    def test_reindex_rewrites_execution_md_from_current_repo_metadata(self, tmp_path):
         _git_commit(tmp_path)
         (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "jest"}}))
 
@@ -231,9 +218,26 @@ class TestReindexRegeneratesExecution:
         out.mkdir()
         (out / "EXECUTION.md").write_text("stale placeholder\n")
 
-        repo_cli._reindex(str(tmp_path), provider="ollama", model="qwen3:8b", ai_target="neutral")
+        layers.run_reindex(str(tmp_path), LlmTarget("ollama", "qwen3:8b"), ai_target="neutral")
 
         content = (out / "EXECUTION.md").read_text()
         assert "npm run test" in content
         assert "stale placeholder" not in content
 
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ("R  new.txt\0old.txt\0", {"new.txt"}),
+        ("C  copy.txt\0src.txt\0", {"copy.txt"}),
+        ("?? fresh.txt\0", {"fresh.txt"}),
+        (" M edited.txt\0", {"edited.txt"}),
+        ("A  with space.txt\0", {"with space.txt"}),
+        ("R  a.txt\0b.txt\0 M c.txt\0", {"a.txt", "c.txt"}),
+        ("", set()),
+    ],
+)
+def test_parse_porcelain_z(stdout, expected):
+    """Rename/copy keep the new path; the trailing old-path field is skipped."""
+    assert repo_state.parse_porcelain_z(stdout) == expected

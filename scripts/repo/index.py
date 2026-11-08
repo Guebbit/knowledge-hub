@@ -52,8 +52,8 @@ _ALLOWLISTED_ARTIFACT_FILES = (
     _OUT / "REPO_CONTEXT.md",
 )
 _ALLOWLISTED_MD_DIRS = (
-    _OUT / "llm-wiki",
-    _OUT / "arch",
+    Path(config.LLM_WIKI_DIR),
+    Path(config.ARCH_DIR),
 )
 _TOKEN_PATTERN = re.compile(r"[a-z0-9]{2,}")
 # Small, fixed English stoplist — question words and function words that carry
@@ -151,6 +151,28 @@ def _load_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _append_block(chunks: list[str], block: list[str]) -> None:
+    """Join a block of lines into one chunk and append it, unless it is blank."""
+    candidate = "\n".join(block).strip()
+    if candidate:
+        chunks.append(candidate)
+
+
+def _append_trailing_block(chunks: list[str], block: list[str]) -> None:
+    """Append the last block, folding a trailing scrap into the previous chunk.
+
+    A closing heading or one-line footer joins the chunk before it rather than
+    standing as a chunk of its own.
+    """
+    candidate = "\n".join(block).strip()
+    if not candidate:
+        return
+    if len(candidate) < _MIN_CHUNK_CHARS and chunks:
+        chunks[-1] = f"{chunks[-1]}\n{candidate}"
+    else:
+        chunks.append(candidate)
+
+
 def _chunk_plain_text(text: str) -> list[str]:
     """Split text into paragraph-like chunks bounded by max character size.
 
@@ -170,33 +192,20 @@ def _chunk_plain_text(text: str) -> list[str]:
         line = raw_line.strip()
         if not line:
             if block and current_len >= _MIN_CHUNK_CHARS:
-                candidate = "\n".join(block).strip()
-                if candidate:
-                    chunks.append(candidate)
-                block = []
-                current_len = 0
+                _append_block(chunks, block)
+                block, current_len = [], 0
             continue
 
         line_len = len(line)
         if current_len + line_len + 1 > _MAX_CHUNK_CHARS and block:
-            candidate = "\n".join(block).strip()
-            if candidate:
-                chunks.append(candidate)
-            block = [line]
-            current_len = line_len
+            _append_block(chunks, block)
+            block, current_len = [line], line_len
         else:
             block.append(line)
             current_len += line_len + 1
 
     if block:
-        candidate = "\n".join(block).strip()
-        if candidate:
-            # A trailing scrap (a closing heading, a one-line footer) joins the
-            # previous chunk rather than standing as a chunk of its own.
-            if len(candidate) < _MIN_CHUNK_CHARS and chunks:
-                chunks[-1] = f"{chunks[-1]}\n{candidate}"
-            else:
-                chunks.append(candidate)
+        _append_trailing_block(chunks, block)
     return chunks
 
 
@@ -234,7 +243,7 @@ def _is_stale_prose_page(repo: Path, page: Path) -> bool:
     allowlist exists to prevent. Page paths are source paths plus '.md', so the
     source is recoverable by stripping one suffix.
     """
-    llm_wiki_root = repo / _OUT / "llm-wiki"
+    llm_wiki_root = repo / config.LLM_WIKI_DIR
     if not page.is_relative_to(llm_wiki_root):
         return False
     source_rel = str(page.relative_to(llm_wiki_root).with_suffix(""))
@@ -580,23 +589,22 @@ def _confident_seed(scored: list[dict[str, object]]) -> bool:
     return float(scored[0]["base_score"]) >= float(scored[1]["base_score"]) * _EXPANSION_CONFIDENCE_RATIO
 
 
-def semantic_query(repo_path: str, *, text: str, top_k: int = 5) -> list[dict[str, object]]:
-    """Run semantic retrieval against the index and return top ranked chunks."""
-    query_text = text.strip()
-    if not query_text:
-        raise ValueError("query text cannot be empty or contain only whitespace")
-
+def _load_index_parts(repo_path: str) -> tuple[dict[str, float], list[object]]:
+    """The index's idf table and chunk list, or a ValueError if the file is malformed."""
     data = load_index(repo_path)
     idf = data.get("idf")
     chunks = data.get("chunks")
     if not isinstance(idf, dict) or not isinstance(chunks, list):
         raise ValueError("index missing idf/chunks")
+    return idf, chunks
 
-    query_tokens = _tokenize(query_text)
-    q_vector, q_norm = _vectorize(query_tokens, idf)
-    if not q_vector:
-        return []
 
+def _score_chunks(q_vector: dict[str, float], q_norm: float, chunks: list[object]) -> list[dict[str, object]]:
+    """Chunks with a positive cosine score against the query, best first.
+
+    Chunks that are not well-formed records (no vector, no norm) are skipped
+    rather than failing the whole query.
+    """
     scored: list[dict[str, object]] = []
     for chunk in chunks:
         if not isinstance(chunk, dict):
@@ -606,47 +614,61 @@ def semantic_query(repo_path: str, *, text: str, top_k: int = 5) -> list[dict[st
         if not isinstance(vector, dict) or not isinstance(norm, (float, int)):
             continue
         base_score = _cosine(q_vector, q_norm, vector, float(norm))
-        if base_score <= 0.0:
-            continue
-        scored.append({"chunk": chunk, "base_score": base_score})
-
-    if not scored:
-        return []
-
+        if base_score > 0.0:
+            scored.append({"chunk": chunk, "base_score": base_score})
     scored.sort(key=lambda item: float(item["base_score"]), reverse=True)
+    return scored
 
-    expanded_q, expanded_norm = q_vector, q_norm
-    if _confident_seed(scored):
-        top_seed = _cap_per_source(
-            scored,
-            limit=min(len(scored), max(top_k * 2, 6)),
-            source_of=lambda item: str(item["chunk"].get("source") or ""),
-        )
 
-        expansion: Counter[str] = Counter()
-        query_set = set(query_tokens)
-        for item in top_seed:
-            chunk = item["chunk"]
-            vector = chunk["vector"]
-            ranked_terms = sorted(vector.items(), key=lambda kv: kv[1], reverse=True)
-            for token, weight in ranked_terms[:_EXPANSION_SEED_TERMS_PER_CHUNK]:
-                if token in query_set:
-                    continue
+def _expansion_terms(scored: list[dict[str, object]], query_tokens: list[str], top_k: int) -> Counter[str]:
+    """Weighted terms drawn from the best distinct-source chunks, minus the query's own terms."""
+    top_seed = _cap_per_source(
+        scored,
+        limit=min(len(scored), max(top_k * 2, 6)),
+        source_of=lambda item: str(item["chunk"].get("source") or ""),
+    )
+    query_set = set(query_tokens)
+    expansion: Counter[str] = Counter()
+    for item in top_seed:
+        ranked_terms = sorted(item["chunk"]["vector"].items(), key=lambda kv: kv[1], reverse=True)
+        for token, weight in ranked_terms[:_EXPANSION_SEED_TERMS_PER_CHUNK]:
+            if token not in query_set:
                 expansion[token] += float(weight)
+    return expansion
 
-        if expansion:
-            expanded_q = dict(q_vector)
-            for token, score in expansion.most_common(_QUERY_EXPANSION_TERMS):
-                expanded_q[token] = expanded_q.get(token, 0.0) + score * _QUERY_EXPANSION_WEIGHT
-            expanded_norm = math.sqrt(sum(value * value for value in expanded_q.values()))
 
+def _expanded_query(
+    q_vector: dict[str, float],
+    q_norm: float,
+    query_tokens: list[str],
+    scored: list[dict[str, object]],
+    top_k: int,
+) -> tuple[dict[str, float], float]:
+    """The query vector widened with vocabulary from the top hits, and its norm.
+
+    Unchanged when the top hit is not clearly ahead (see _confident_seed) or no
+    expansion terms were found.
+    """
+    if not _confident_seed(scored):
+        return q_vector, q_norm
+    expansion = _expansion_terms(scored, query_tokens, top_k)
+    if not expansion:
+        return q_vector, q_norm
+    expanded = dict(q_vector)
+    for token, score in expansion.most_common(_QUERY_EXPANSION_TERMS):
+        expanded[token] = expanded.get(token, 0.0) + score * _QUERY_EXPANSION_WEIGHT
+    return expanded, math.sqrt(sum(value * value for value in expanded.values()))
+
+
+def _shape_results(
+    scored: list[dict[str, object]], expanded_q: dict[str, float], expanded_norm: float
+) -> list[dict[str, object]]:
+    """Blend base and expanded scores into the result records, best first."""
     results: list[dict[str, object]] = []
     for item in scored:
         chunk = item["chunk"]
-        vector = chunk["vector"]
-        norm = float(chunk["norm"])
         base_score = float(item["base_score"])
-        expanded_score = _cosine(expanded_q, expanded_norm, vector, norm)
+        expanded_score = _cosine(expanded_q, expanded_norm, chunk["vector"], float(chunk["norm"]))
         final_score = (_BASE_SCORE_WEIGHT * base_score) + (_EXPANDED_SCORE_WEIGHT * expanded_score)
         results.append(
             {
@@ -657,6 +679,25 @@ def semantic_query(repo_path: str, *, text: str, top_k: int = 5) -> list[dict[st
                 "text": chunk.get("text"),
             }
         )
-
     results.sort(key=lambda item: float(item["score"]), reverse=True)
-    return _cap_per_source(results, limit=max(1, top_k))
+    return results
+
+
+def semantic_query(repo_path: str, *, text: str, top_k: int = 5) -> list[dict[str, object]]:
+    """Run semantic retrieval against the index and return top ranked chunks."""
+    query_text = text.strip()
+    if not query_text:
+        raise ValueError("query text cannot be empty or contain only whitespace")
+
+    idf, chunks = _load_index_parts(repo_path)
+    query_tokens = _tokenize(query_text)
+    q_vector, q_norm = _vectorize(query_tokens, idf)
+    if not q_vector:
+        return []
+
+    scored = _score_chunks(q_vector, q_norm, chunks)
+    if not scored:
+        return []
+
+    expanded_q, expanded_norm = _expanded_query(q_vector, q_norm, query_tokens, scored, top_k)
+    return _cap_per_source(_shape_results(scored, expanded_q, expanded_norm), limit=max(1, top_k))

@@ -9,8 +9,9 @@ To change note structure or style: edit the prompts and build_frontmatter() here
 import json
 import re
 from datetime import date
+from typing import NamedTuple
 
-from shared.providers import call_llm
+from shared.providers import LlmTarget, call_llm
 
 # --- Prompts -----------------------------------------------------------------
 #
@@ -121,48 +122,78 @@ Rules:
 
 
 # --- Public API --------------------------------------------------------------
-# All generation functions return a 3-tuple: (body, tags, suggested_title).
-# str | None means the value is either a string or None (Python 3.10+ union syntax).
+# Every call takes the LlmTarget to run on and hands back the one that actually
+# answered (it differs after a credential fallback). Pass that one to the next
+# call so the fallback sticks instead of being rediscovered each time.
 
-def generate_note(topic: str, vault_titles: list[str] | None = None) -> tuple[str, list[str], str | None]:
+class Generated(NamedTuple):
+    """One generated note: parsed body, tags, the model's suggested title, and the target used."""
+
+    body: str
+    tags: list[str]
+    title: str | None
+    target: LlmTarget
+
+
+def generate_note(topic: str, target: LlmTarget, vault_titles: list[str] | None = None) -> Generated:
     """Ask the LLM to write a note about a topic from scratch."""
     vault_context = _build_vault_context(vault_titles)
-    return _generate(_GENERATE_PROMPT.format(topic=topic, vault_context=vault_context))
+    return _generate(_GENERATE_PROMPT.format(topic=topic, vault_context=vault_context), target)
 
 
-def digest_note(source: str, prompt: str | None = None, vault_titles: list[str] | None = None) -> tuple[str, list[str], str | None]:
+def digest_note(
+    source: str, target: LlmTarget, prompt: str | None = None, vault_titles: list[str] | None = None
+) -> Generated:
     """Ask the LLM to restructure existing content (from a file) into a note."""
     vault_context = _build_vault_context(vault_titles)
-    return _generate(_DIGEST_PROMPT.format(source=source, extra=_build_extra(prompt), vault_context=vault_context))
+    return _generate(
+        _DIGEST_PROMPT.format(source=source, extra=_build_extra(prompt), vault_context=vault_context), target
+    )
 
 
-def plan_notes(content: str, n: int | None = None) -> list[str]:
-    """Ask the LLM to return a JSON list of subtopic titles."""
+def plan_notes(content: str, target: LlmTarget, n: int | None = None) -> tuple[list[str], LlmTarget]:
+    """Ask the LLM for a JSON list of subtopic titles; return it with the target used."""
     n_instruction = f"exactly {n}" if n else "3 to 6"
-    raw = call_llm(_PLAN_PROMPT.format(content=content, n_instruction=n_instruction))
+    raw, used = call_llm(_PLAN_PROMPT.format(content=content, n_instruction=n_instruction), target)
     raw = raw.strip()
     # The model sometimes wraps JSON in ```json ... ``` — strip those fences before parsing
     raw = re.sub(r"^```[^\n]*\n?", "", raw)   # remove opening fence
     raw = re.sub(r"\n?```\s*$", "", raw)       # remove closing fence
-    return json.loads(raw.strip())             # json.loads turns a JSON string into a Python list
+    return json.loads(raw.strip()), used       # json.loads turns a JSON string into a Python list
 
 
-def generate_note_with_context(subtopic: str, context: str, vault_titles: list[str] | None = None) -> tuple[str, list[str], str | None]:
+def generate_note_with_context(
+    subtopic: str, context: str, target: LlmTarget, vault_titles: list[str] | None = None
+) -> Generated:
     """Generate a subtopic note that knows it belongs to a broader topic."""
     vault_context = _build_vault_context(vault_titles)
-    return _generate(_GENERATE_WITH_CONTEXT_PROMPT.format(subtopic=subtopic, context=context, vault_context=vault_context))
+    return _generate(
+        _GENERATE_WITH_CONTEXT_PROMPT.format(subtopic=subtopic, context=context, vault_context=vault_context),
+        target,
+    )
 
 
-def digest_subtopic(subtopic: str, source: str, prompt: str | None = None, vault_titles: list[str] | None = None) -> tuple[str, list[str], str | None]:
+def digest_subtopic(
+    subtopic: str,
+    source: str,
+    target: LlmTarget,
+    prompt: str | None = None,
+    vault_titles: list[str] | None = None,
+) -> Generated:
     """Extract and expand a focused subtopic from existing source content."""
     vault_context = _build_vault_context(vault_titles)
-    return _generate(_DIGEST_SUBTOPIC_PROMPT.format(source=source, subtopic=subtopic, extra=_build_extra(prompt), vault_context=vault_context))
+    return _generate(
+        _DIGEST_SUBTOPIC_PROMPT.format(
+            source=source, subtopic=subtopic, extra=_build_extra(prompt), vault_context=vault_context
+        ),
+        target,
+    )
 
 
-def link_note(body: str, vault_titles: list[str]) -> str:
-    """Ask the LLM to inject [[wikilinks]] into an existing note body."""
+def link_note(body: str, vault_titles: list[str], target: LlmTarget) -> tuple[str, LlmTarget]:
+    """Ask the LLM to inject [[wikilinks]] into an existing note body; return it with the target used."""
     titles = "\n".join(f"- {t}" for t in vault_titles)
-    return call_llm(_LINK_PROMPT.format(body=body, titles=titles))
+    return call_llm(_LINK_PROMPT.format(body=body, titles=titles), target)
 
 
 def build_frontmatter(title: str, tags: list[str], folder: str) -> str:
@@ -205,9 +236,11 @@ def _build_vault_context(titles: list[str] | None) -> str:
     return f"\nEXISTING NOTES — use [[Note Title]] to link where genuinely relevant (first mention only):\n{title_list}\n"
 
 
-def _generate(prompt: str) -> tuple[str, list[str], str | None]:
+def _generate(prompt: str, target: LlmTarget) -> Generated:
     """Call the LLM and parse its response. Shared by all generation functions."""
-    return _parse_response(call_llm(prompt))
+    raw, used = call_llm(prompt, target)
+    body, tags, title = _parse_response(raw)
+    return Generated(body, tags, title, used)
 
 
 def _strip_field(raw: str, field: str) -> tuple[str, str | None]:

@@ -37,7 +37,7 @@ This is architectural, not a missing setting:
   subprocess. Its only backends are `claude` (Anthropic API), `openai`,
   `ollama-json` (local Ollama), and `claude-cli`. There is **no Copilot
   backend**, and graphify has no generic "shell out to a CLI" path that Copilot
-  could plug into. See the `_BACKEND_MAP` in [scripts/repo.py](../scripts/repo.py).
+  could plug into. See the `BACKEND_MAP` in [scripts/repo/graphify.py](../scripts/repo/graphify.py).
 - **`2brain arch`** runs [CodeBoarding](https://github.com/CodeBoarding/CodeBoarding),
   which accepts **only** `openai`, `anthropic`, or `ollama`. It doesn't even
   support the `claude-code` CLI, let alone Copilot.

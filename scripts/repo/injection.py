@@ -15,10 +15,10 @@ never re-ingests our own Markdown as source.
 from __future__ import annotations
 
 import re
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+from repo import git
 from repo import memory as repo_memory
 from repo.vault import repo_display_name
 from shared import config
@@ -69,20 +69,20 @@ def _probe_artifacts(repo: Path) -> list[tuple[str, str]]:
     if repo_memory.load_entries(str(repo)):
         found.append((f"{_OUT}/REPO_MEMORY.md", "durable repository memory entries"))
 
-    llm_wiki_dir = repo / _OUT / "llm-wiki"
+    llm_wiki_dir = repo / config.LLM_WIKI_DIR
     if llm_wiki_dir.is_dir() and any(llm_wiki_dir.rglob("*.md")):
         found.append((
-            f"{_OUT}/llm-wiki/",
+            f"{config.LLM_WIKI_DIR}/",
             "per-file machine-oriented pages, one per source file (page path = source path + `.md`)",
         ))
 
-    modules_dir = repo / _OUT / "modules"
+    modules_dir = repo / config.MODULES_DIR
     if modules_dir.is_dir() and any(modules_dir.glob("*.md")):
-        found.append((f"{_OUT}/modules/", "human-oriented module notes, mirrored into Obsidian"))
+        found.append((f"{config.MODULES_DIR}/", "human-oriented module notes, mirrored into Obsidian"))
 
-    arch_dir = repo / _OUT / "arch"
+    arch_dir = repo / config.ARCH_DIR
     if arch_dir.is_dir() and any(arch_dir.glob("*.md")):
-        found.append((f"{_OUT}/arch/", "component/topic pages with Mermaid diagrams"))
+        found.append((f"{config.ARCH_DIR}/", "component/topic pages with Mermaid diagrams"))
 
     return found
 
@@ -115,23 +115,23 @@ def _routing_rules(repo: Path, *, head: str) -> str:
     """
     present = {path for path, _ in _probe_artifacts(repo)}
     rules: list[str] = []
-    overview_path = f"{_OUT}/llm-wiki/OVERVIEW.md"
-    module_index_path = f"{_OUT}/modules/{repo_display_name(str(repo))}_INDEX.md"
+    overview_path = f"{config.LLM_WIKI_DIR}/OVERVIEW.md"
+    module_index_path = f"{config.MODULES_DIR}/{repo_display_name(str(repo))}_INDEX.md"
     if (repo / overview_path).exists() and (repo / module_index_path).exists():
         rules.append(
             "- **First contact with an unfamiliar codebase** → "
             f"`{overview_path}` for orientation, then `{module_index_path}` for the module map."
         )
-    if any(path.startswith(f"{_OUT}/llm-wiki/") for path in present):
+    if any(path.startswith(f"{config.LLM_WIKI_DIR}/") for path in present):
         rules.append(
             "- **Editing or reading a source file** → read "
-            f"`{_OUT}/llm-wiki/<path>.md` first (page path = source path + `.md`). "
+            f"`{config.LLM_WIKI_DIR}/<path>.md` first (page path = source path + `.md`). "
             "It carries the file's purpose, key elements, graph neighbours, and gotchas "
             "not in the source."
         )
-    if any(path.startswith(f"{_OUT}/arch/") for path in present):
+    if any(path.startswith(f"{config.ARCH_DIR}/") for path in present):
         rules.append(
-            f'- **"How is this structured?" / "where does X live?"** → `{_OUT}/arch/overview.md`, '
+            f'- **"How is this structured?" / "where does X live?"** → `{config.ARCH_DIR}/overview.md`, '
             "then the component page it points to."
         )
     if f"{_OUT}/EXECUTION.md" in present:
@@ -286,12 +286,7 @@ def _git_ignores(repo: Path, relative_path: str) -> bool:
     as "not ignored", so the exclusion is written explicitly rather than assumed.
     """
     try:
-        result = subprocess.run(
-            ["git", "check-ignore", "--quiet", "--no-index", "--", relative_path],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-        )
+        result = git.capture(str(repo), ["check-ignore", "--quiet", "--no-index", "--", relative_path])
     except OSError:
         return False
     return result.returncode == 0
@@ -394,13 +389,13 @@ def _gitignore_block() -> str:
     return "\n".join([
         _HASH_MARKER_START,
         f"{graphify_out}/cache/",
-        f"{graphify_out}/graph.json",
+        config.GRAPH_JSON,
         f"{graphify_out}/manifest.json",
         f"{graphify_out}/.graphify_analysis.json",
         f"{graphify_out}/.graphify_labels.json*",
         f"{graphify_out}/graph.html",
         f"{graphify_out}/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/",
-        f"{_OUT}/modules/.modules-cache.json",
+        f"{config.MODULES_DIR}/.modules-cache.json",
         f"{_OUT}/repo-index.json",
         ".codeboarding/",
         _HASH_MARKER_END,

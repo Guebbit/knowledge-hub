@@ -140,7 +140,7 @@ Everything above is something a person has to run. That was the whole failure: `
 
 The two files that load automatically now carry their own expiry date, so an assistant reading stale artifacts is told they may be stale without anyone running `check`. This matters more as the artifacts get better: the more an assistant is told to trust `.2brain/`, the more damage a stale `.2brain/` does. A *missing* artifact fails loudly; a stale one does not fail at all.
 
-**The producer side — the run offers the hook.** A full run ends by asking once whether to install the post-commit hook, and installs it on a keypress (`_offer_hook` in `scripts/repo.py`). It stays silent when our hook is already installed, outside a git repository, and when `REPO_HOOK_PROMPT=0`. A *foreign* `post-commit` hook is never touched or overwritten — the run says it is there and names the command, nothing more. Non-interactive runs print the one-line command instead of prompting, so a CI log still carries the hint. The end of a run is the only moment the state file is guaranteed fresh, which makes it the honest moment to ask.
+**The producer side — the run offers the hook.** A full run ends by asking once whether to install the post-commit hook, and installs it on a keypress (`offer_hook` in `scripts/repo/hook.py`). It stays silent when our hook is already installed, outside a git repository, and when `REPO_HOOK_PROMPT=0`. A *foreign* `post-commit` hook is never touched or overwritten — the run says it is there and names the command, nothing more. Non-interactive runs print the one-line command instead of prompting, so a CI log still carries the hint. The end of a run is the only moment the state file is guaranteed fresh, which makes it the honest moment to ask.
 
 ---
 
@@ -296,7 +296,7 @@ Putting it together — this is the "what combines with what" map:
 | `hook` | — | — | — | — | — | — | — | — | — | — |
 
 Reading the table:
-- **`all`** runs `graph → wiki → arch` in that order, and each of the three calls `_build_layers` on the way out — so memory/index/context/injection are rebuilt **three times** in one run (`●×3`). They are deterministic and cheap, so this costs seconds, not tokens; the benefit is that a run which dies in the arch layer still leaves a consistent index covering everything the graph and wiki layers produced.
+- **`all`** runs `graph → wiki → arch` in that order, and each of the three calls `build_layers` (`scripts/repo/layers.py`) on the way out — so memory/index/context/injection are rebuilt **three times** in one run (`●×3`). They are deterministic and cheap, so this costs seconds, not tokens; the benefit is that a run which dies in the arch layer still leaves a consistent index covering everything the graph and wiki layers produced.
 - **`graph`** is the only command that runs the full stack from extraction up.
 - **`reindex`** rebuilds everything *above* the graph from existing artifacts — use it after editing memory or switching AI target without paying for re-extraction.
 - **`remember`** adds a fact, then rebuilds index→context→injection so the fact is immediately retrievable, and moves the state baseline.

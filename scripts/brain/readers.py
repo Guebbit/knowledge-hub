@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from shared.config import AUDIO_EXTENSIONS, MODELS_PATH
-from shared.utils import die
+from shared.utils import UserError
 
 
 def read_source(path: Path) -> str:
@@ -36,8 +36,8 @@ def _read_audio(path: Path) -> str:
     """Transcribe audio/video to text using Whisper."""
     try:
         from faster_whisper import WhisperModel
-    except ImportError:
-        die("faster-whisper not installed — run: pip install faster-whisper")
+    except ImportError as exc:
+        raise UserError("faster-whisper not installed — run: pip install faster-whisper") from exc
 
     model_size = os.getenv("WHISPER_MODEL", "base")
     print(f"Transcribing '{path.name}' with Whisper ({model_size}) ...")
@@ -60,8 +60,8 @@ def _read_pdf(path: Path) -> str:
     """Extract text from a PDF page by page."""
     try:
         import pypdf
-    except ImportError:
-        die("pypdf not installed — run: pip install pypdf")
+    except ImportError as exc:
+        raise UserError("pypdf not installed — run: pip install pypdf") from exc
 
     reader = pypdf.PdfReader(str(path))
     # extract_text() returns None for image-only pages — "or ''" turns None into an empty string

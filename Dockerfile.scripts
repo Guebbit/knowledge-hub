@@ -88,7 +88,10 @@ RUN python -m venv /opt/codeboarding \
 #   • a context-window budget middleware so tool results can never push the
 #     agent's conversation past the model's real window (CODEBOARDING_CONTEXT_WINDOW;
 #     Ollama otherwise silently truncates the prompt → empty answers → 5 retries);
-#   • readFile chunk size from env (CODEBOARDING_READ_FILE_LINES; upstream is 300).
+#   • readFile chunk size from env (CODEBOARDING_READ_FILE_LINES; upstream is 300);
+#   • unique component names: a validator makes the model rename a child that reuses
+#     its parent's name, and finalize_for_save renames any leftover duplicate
+#     (upstream uses names as unique keys, so one repeat crashes render_docs()).
 # repo/arch.py sets all of these per run; every default is the stock value, so
 # behaviour is unchanged unless 2brain opts in. Each patch is an exact-text
 # replacement that must match once — see patches/codeboarding/apply.py — so a

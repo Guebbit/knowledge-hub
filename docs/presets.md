@@ -21,10 +21,10 @@ differently depending on which provider they name.
 PRESETS["deep"] = ("openai", "gpt-4o")
 
           ▼ selected by DEFAULT_PRESET or --preset
-config.PROVIDER = "openai" ,  config.MODEL = "gpt-4o"
+LlmTarget("openai", "gpt-4o")      (passed explicitly to every call)
 
           ▼ looked up in _ADAPTERS (providers.py)
-_call_openai(prompt)  →  the actual work
+_call_openai(prompt, "gpt-4o")  →  the actual work
 ```
 
 Steps:
@@ -85,7 +85,7 @@ hardened of the two:
 | Auth | whatever Claude Code login is active on the machine | token from `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` — must be a **fine-grained** PAT with "Copilot Requests"; classic `ghp_` tokens rejected |
 | Output parsing | `--output-format json` → read `result` | `--silent --no-color`, then strip ANSI escapes |
 | Sandboxing | none | tools disabled (`--available-tools none`), `--disable-builtin-mcps`, `--no-custom-instructions`, runs in a temp cwd so it can't scan the target repo |
-| Auth-failure behaviour | dies | detects auth errors and offers a local Ollama fallback |
+| Auth-failure behaviour | dies | detects auth errors and falls back to local Ollama |
 
 Why the extra hardening on `copilot-cli`? Because `2brain`'s repo-intelligence
 layers feed **untrusted repository content** into prompts, so that adapter forces a hermetic, text-only
@@ -119,10 +119,17 @@ knowledge-hub's `call_llm` path, so they can't be pointed at a CLI provider.
 
 ## Fallback behaviour
 
-Every cloud/CLI adapter shares one safety net: if the credential is missing (or a
-Copilot auth error occurs), it warns and offers to fall back to the local `fast`
-preset (Ollama). In non-interactive runs (piped / CI) it falls back
-automatically; interactively it asks first. So a missing key degrades to "slow
+Every cloud/CLI adapter shares one safety net: a missing credential falls back
+to the local `fast` preset (Ollama).
+
+- **Before a run** (`2brain` commands and `main.py`): the credential is checked up
+  front. Interactively it asks `Use local fallback … [Y/n]`; piped / CI it falls
+  back automatically. Declining stops with the reason.
+- **During a run**: a Copilot auth error only shows up at call time, so `call_llm`
+  falls back on its own (no prompt) and returns the fallback target. Later calls
+  in the run keep using it, and pages are stamped with the model that wrote them.
+
+So a missing key degrades to "slow
 but free local model", not a hard crash — provided Ollama is running.
 
 ---

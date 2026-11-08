@@ -30,10 +30,12 @@ Supported file types: .md .txt .pdf .html .mp3 .mp4 .wav .m4a .webm .ogg .flac
 Supported providers:  ollama | anthropic | openai | claude-code | copilot-cli  (set via presets in .env)
 """
 import argparse
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 from brain.builder import (
+    Generated,
     build_frontmatter,
     digest_note,
     digest_subtopic,
@@ -43,14 +45,17 @@ from brain.builder import (
     plan_notes,
 )
 from brain.readers import read_source
-
-# Import the module object so we can mutate config.PROVIDER / config.MODEL at runtime.
-# "from config import PROVIDER" would give us a copy that ignores later changes.
 from shared import config
-from shared.config import FOLDERS, VAULT_PATH  # these are never mutated at runtime
-from shared.utils import die, slugify
+from shared.cli import preflight_credentials
+from shared.config import FOLDERS, VAULT_PATH
+from shared.providers import LlmTarget
+from shared.utils import UserError, die, slugify
 
 # --- Helpers -----------------------------------------------------------------
+
+# Folder used when neither -f nor a note's own frontmatter names one.
+INBOX = "Inbox"
+
 
 def _parse_frontmatter(path: Path) -> dict[str, str]:
     """Return all key-value pairs from a note's YAML frontmatter as a dict."""
@@ -93,15 +98,15 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
     return "", text
 
 
-def _apply_preset(args: argparse.Namespace) -> None:
-    """Switch to a non-default preset if --preset was passed."""
+def _resolve_target(args: argparse.Namespace) -> LlmTarget:
+    """The target for this run: --preset if given, else the DEFAULT_PRESET provider and model."""
     if not args.preset:
-        return
+        return LlmTarget(config.PROVIDER, config.MODEL)
     name = args.preset.lower()
     if name not in config.PRESETS:
         die(f"preset '{name}' not defined — add PRESET_{name.upper()}=provider:model to .env")
     # tuple unpacking: PRESETS["deep"] = ("openai", "gpt-4o")
-    config.PROVIDER, config.MODEL = config.PRESETS[name]
+    return LlmTarget(*config.PRESETS[name])
 
 
 def _write_note(content: str, tags: list[str], title: str, folder: str, folder_path: Path) -> None:
@@ -113,6 +118,51 @@ def _write_note(content: str, tags: list[str], title: str, folder: str, folder_p
         filepath = folder_path / (slugify(title) + f"-{date.today().isoformat()}.md")
     filepath.write_text(build_frontmatter(title, tags, folder) + content)
     print(f"Created  : {filepath}")
+
+
+@dataclass(frozen=True)
+class _SubtopicContext:
+    """What each subtopic note may draw on, beyond its own title.
+
+    - `use_context` False  → each subtopic is written from scratch.
+    - `source` given       → each subtopic is extracted from that source text.
+    - otherwise            → each subtopic is written as part of the parent `topic`.
+    """
+
+    source: str | None
+    topic: str | None
+    use_context: bool
+
+
+def _generate_subtopic(
+    subtopic: str, context: _SubtopicContext, args: argparse.Namespace, vault_titles: list[str] | None, target: LlmTarget
+) -> Generated:
+    """Generate one subtopic note with whichever generator the context calls for."""
+    if not context.use_context:
+        return generate_note(subtopic, target, vault_titles=vault_titles)
+    if context.source is not None:
+        return digest_subtopic(subtopic, context.source, target, prompt=args.prompt, vault_titles=vault_titles)
+    return generate_note_with_context(subtopic, context.topic, target, vault_titles=vault_titles)
+
+
+def _explore_subtopics(
+    plan_content: str,
+    context: _SubtopicContext,
+    args: argparse.Namespace,
+    folder: str,
+    vault_titles: list[str] | None,
+    target: LlmTarget,
+) -> LlmTarget:
+    """Plan subtopics from `plan_content`, then generate and write one note each; return the last target used."""
+    subtopics, target = plan_notes(plan_content, target, n=args.split)
+    print(f"Subtopics: {', '.join(subtopics)}")
+    for subtopic in subtopics:
+        print(f"Generating: '{subtopic}' ...")
+        note = _generate_subtopic(subtopic, context, args, vault_titles, target)
+        target = note.target
+        # llm_title is ignored — plan titles are already short
+        _write_note(note.body, note.tags, subtopic, folder, VAULT_PATH / folder)
+    return target
 
 
 def _load_vault_titles(link: bool) -> list[str] | None:
@@ -166,8 +216,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 # --- Mode handlers -----------------------------------------------------------
 # One function per invocation mode. main() validates + dispatches to exactly one.
+# Each takes the LlmTarget to start on; any fallback it hits stays local to the run.
 
-def _run_relink(args: argparse.Namespace) -> None:
+def _run_relink(args: argparse.Namespace, target: LlmTarget) -> None:
     """Add [[wikilinks]] to a single existing note without regenerating it."""
     src = Path(args.relink)
     if not src.exists():
@@ -177,12 +228,12 @@ def _run_relink(args: argparse.Namespace) -> None:
     vault_titles = [t for t in _build_vault_index().values() if t != current_title]
     fm_raw, body = _split_frontmatter(src.read_text())
     print(f"Relinking: {src} ({len(vault_titles)} notes in index) ...")
-    new_body = link_note(body, vault_titles)
+    new_body, _ = link_note(body, vault_titles, target)
     src.write_text(fm_raw + "\n" + new_body.strip() + "\n")
     print(f"Done     : {src}")
 
 
-def _run_relink_all(args: argparse.Namespace) -> None:
+def _run_relink_all(args: argparse.Namespace, target: LlmTarget) -> None:
     """Add [[wikilinks]] to every note in the vault (or one folder with -f)."""
     vault_index = _build_vault_index()
     all_titles = list(vault_index.values())
@@ -196,12 +247,20 @@ def _run_relink_all(args: argparse.Namespace) -> None:
         titles_without_self = [t for t in all_titles if t != current_title]
         fm_raw, body = _split_frontmatter(note.read_text())
         print(f"  → {note.name} ...")
-        new_body = link_note(body, titles_without_self)
+        new_body, target = link_note(body, titles_without_self, target)
         note.write_text(fm_raw + "\n" + new_body.strip() + "\n")
     print(f"Done     : {len(items)} notes relinked")
 
 
-def _run_merge(args: argparse.Namespace) -> None:
+def _merge_folder(args: argparse.Namespace, first: Path) -> str:
+    """Target folder for a merge: -f, else the first source's own frontmatter folder, else Inbox."""
+    if args.folder:
+        return args.folder
+    folder = _parse_frontmatter(first).get("folder")
+    return folder if folder in FOLDERS else INBOX
+
+
+def _run_merge(args: argparse.Namespace, target: LlmTarget) -> None:
     """Merge two or more files into one note (or split the result with --explore)."""
     paths = [Path(p) for p in args.merge]
     for p in paths:
@@ -213,12 +272,7 @@ def _run_merge(args: argparse.Namespace) -> None:
     )
 
     title = args.title or _title_from_filename(paths[0].stem)
-
-    if args.folder:
-        folder = args.folder
-    else:
-        fm = _parse_frontmatter(paths[0])
-        folder = fm.get("folder") if fm.get("folder") in FOLDERS else "Inbox"
+    folder = _merge_folder(args, paths[0])
     folder_path = VAULT_PATH / folder
     folder_path.mkdir(parents=True, exist_ok=True)
 
@@ -227,34 +281,30 @@ def _run_merge(args: argparse.Namespace) -> None:
     print(f"Merging  : {len(paths)} file(s) → '{title}' ...")
 
     if args.explore or args.split is not None:
-        subtopics = plan_notes(combined, n=args.split)
-        print(f"Subtopics: {', '.join(subtopics)}")
-        for subtopic in subtopics:
-            print(f"Generating: '{subtopic}' ...")
-            body, tags, _ = digest_subtopic(subtopic, combined, prompt=args.prompt, vault_titles=vault_titles)
-            _write_note(body, tags, subtopic, folder, folder_path)
+        context = _SubtopicContext(source=combined, topic=None, use_context=True)
+        _explore_subtopics(combined, context, args, folder, vault_titles, target)
     else:
-        body, tags, llm_title = digest_note(combined, prompt=args.prompt, vault_titles=vault_titles)
-        _write_note(body, tags, args.title or llm_title or title, folder, folder_path)
+        note = digest_note(combined, target, prompt=args.prompt, vault_titles=vault_titles)
+        _write_note(note.body, note.tags, args.title or note.title or title, folder, folder_path)
 
 
-def _run_rework(args: argparse.Namespace) -> None:
+def _run_rework(args: argparse.Namespace, target: LlmTarget) -> None:
     """Rework an existing vault note in place (overwrites the file)."""
     src = Path(args.rework)
     if not src.exists():
         die(f"file not found: {src}")
     fm = _parse_frontmatter(src)
-    folder = fm.get("folder") if fm.get("folder") in FOLDERS else (args.folder or "Inbox")
+    folder = fm.get("folder") if fm.get("folder") in FOLDERS else (args.folder or INBOX)
     title = args.title or fm.get("title") or _title_from_filename(src.stem)
     print(f"Reworking: {src}")
-    body, tags, llm_title = digest_note(read_source(src), prompt=args.prompt)
-    src.write_text(build_frontmatter(args.title or llm_title or title, tags, folder) + body)
+    note = digest_note(read_source(src), target, prompt=args.prompt)
+    src.write_text(build_frontmatter(args.title or note.title or title, note.tags, folder) + note.body)
     print(f"Done     : {src}")
 
 
-def _run_chain(args: argparse.Namespace) -> None:
+def _run_chain(args: argparse.Namespace, target: LlmTarget) -> None:
     """Chain mode: one note (or one explore/split batch) per positional topic."""
-    folder = args.folder or "Inbox"
+    folder = args.folder or INBOX
     folder_path = VAULT_PATH / folder
     folder_path.mkdir(parents=True, exist_ok=True)
     vault_titles = _load_vault_titles(args.link)
@@ -263,36 +313,32 @@ def _run_chain(args: argparse.Namespace) -> None:
     for i, t in enumerate(args.topic, 1):
         print(f"\n[{i}/{len(args.topic)}] '{t}' ...")
         if args.explore or args.split is not None:
-            subtopics = plan_notes(t, n=args.split)
-            print(f"Subtopics: {', '.join(subtopics)}")
-            for subtopic in subtopics:
-                print(f"Generating: '{subtopic}' ...")
-                if args.no_context:
-                    body, tags, _ = generate_note(subtopic, vault_titles=vault_titles)
-                else:
-                    body, tags, _ = generate_note_with_context(subtopic, t, vault_titles=vault_titles)
-                _write_note(body, tags, subtopic, folder, folder_path)
+            context = _SubtopicContext(source=None, topic=t, use_context=not args.no_context)
+            target = _explore_subtopics(t, context, args, folder, vault_titles, target)
         else:
-            body, tags, llm_title = generate_note(t, vault_titles=vault_titles)
-            _write_note(body, tags, llm_title or t, folder, folder_path)
+            note = generate_note(t, target, vault_titles=vault_titles)
+            target = note.target
+            _write_note(note.body, note.tags, note.title or t, folder, folder_path)
 
 
-def _run_single(args: argparse.Namespace) -> None:
-    """Single-topic mode: generate or digest one topic, optionally explore/split."""
-    # Normalize the (possibly empty) topic list to a plain string.
+def _single_source(args: argparse.Namespace) -> tuple[str | None, Path | None, str | None]:
+    """(topic, source file, title) for single-topic mode; dies when --from-file is missing."""
     topic = args.topic[0] if args.topic else None
+    if not args.from_file:
+        return topic, None, args.title or topic
+    src = Path(args.from_file)
+    if not src.exists():
+        die(f"file not found: {src}")
+    # .stem = filename without extension → "my-notes.md" becomes "my notes"
+    return topic, src, args.title or _title_from_filename(src.stem)
 
-    src = None
-    if args.from_file:
-        src = Path(args.from_file)
-        if not src.exists():
-            die(f"file not found: {src}")
-        # .stem = filename without extension → "my-notes.md" becomes "my notes"
-        title = args.title or _title_from_filename(src.stem)
-    else:
-        title = args.title or topic
 
-    folder_path = VAULT_PATH / (args.folder or "Inbox")
+def _run_single(args: argparse.Namespace, target: LlmTarget) -> None:
+    """Single-topic mode: generate or digest one topic, optionally explore/split."""
+    topic, src, title = _single_source(args)
+
+    folder = args.folder or INBOX
+    folder_path = VAULT_PATH / folder
     folder_path.mkdir(parents=True, exist_ok=True)  # create folder if it doesn't exist yet
     print(f"Target   : {folder_path}")
 
@@ -302,27 +348,36 @@ def _run_single(args: argparse.Namespace) -> None:
     if args.explore or args.split is not None:
         plan_content = read_source(src) if src else topic
         print(f"Planning : subtopics for '{title}' ...")
-        subtopics = plan_notes(plan_content, n=args.split)
-        print(f"Subtopics: {', '.join(subtopics)}")
-        for subtopic in subtopics:
-            print(f"Generating: '{subtopic}' ...")
-            if src and not args.no_context:
-                body, tags, _ = digest_subtopic(subtopic, plan_content, prompt=args.prompt, vault_titles=vault_titles)
-            elif not src and not args.no_context:
-                body, tags, _ = generate_note_with_context(subtopic, topic, vault_titles=vault_titles)
-            else:
-                body, tags, _ = generate_note(subtopic, vault_titles=vault_titles)
-            # _ discards llm_title — plan titles are already short
-            _write_note(body, tags, subtopic, args.folder or "Inbox", folder_path)
+        context = _SubtopicContext(
+            source=plan_content if src else None, topic=topic, use_context=not args.no_context
+        )
+        _explore_subtopics(plan_content, context, args, folder, vault_titles, target)
+        return
+
+    if src:
+        print(f"Digesting: {src.name} ...")
+        note = digest_note(read_source(src), target, prompt=args.prompt, vault_titles=vault_titles)
     else:
-        if src:
-            print(f"Digesting: {src.name} ...")
-            body, tags, llm_title = digest_note(read_source(src), prompt=args.prompt, vault_titles=vault_titles)
-        else:
-            print(f"Generating: '{title}' ...")
-            body, tags, llm_title = generate_note(topic, vault_titles=vault_titles)
-        # Priority: explicit --title > LLM suggestion > original topic/filename
-        _write_note(body, tags, args.title or llm_title or title, args.folder or "Inbox", folder_path)
+        print(f"Generating: '{title}' ...")
+        note = generate_note(topic, target, vault_titles=vault_titles)
+    # Priority: explicit --title > LLM suggestion > original topic/filename
+    _write_note(note.body, note.tags, args.title or note.title or title, folder, folder_path)
+
+
+def _dispatch(args: argparse.Namespace, target: LlmTarget) -> None:
+    """Run exactly one mode handler (order matters — first match wins)."""
+    if args.relink:
+        _run_relink(args, target)
+    elif args.relink_all:
+        _run_relink_all(args, target)
+    elif args.merge:
+        _run_merge(args, target)
+    elif args.rework:
+        _run_rework(args, target)
+    elif args.topic and len(args.topic) > 1:
+        _run_chain(args, target)
+    else:
+        _run_single(args, target)
 
 
 def main() -> None:
@@ -332,22 +387,14 @@ def main() -> None:
     if not args.rework and not args.relink and not args.relink_all and not args.from_file and not args.topic and not args.merge:
         parser.error("provide a topic (or multiple topics to chain), --from-file, --rework, --relink, --relink-all, or --merge")
 
-    _apply_preset(args)
-    print(f"Provider : {config.PROVIDER}  |  Model: {config.MODEL}")
+    target = preflight_credentials(_resolve_target(args))
+    print(f"Provider : {target.provider}  |  Model: {target.model}")
 
-    # Dispatch to exactly one mode handler (order matters — first match wins).
-    if args.relink:
-        _run_relink(args)
-    elif args.relink_all:
-        _run_relink_all(args)
-    elif args.merge:
-        _run_merge(args)
-    elif args.rework:
-        _run_rework(args)
-    elif args.topic and len(args.topic) > 1:
-        _run_chain(args)
-    else:
-        _run_single(args)
+    # The handlers raise UserError (a failed LLM call, a missing CLI); this is the one place that turns it into an exit.
+    try:
+        _dispatch(args, target)
+    except UserError as exc:
+        die(str(exc))
 
 
 # Only runs when executed directly (python main.py ...), not when imported

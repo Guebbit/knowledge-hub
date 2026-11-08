@@ -14,10 +14,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from repo import git
 from shared import config
 
 _SCRIPT_KEYWORDS = ("test", "build", "lint", "start", "dev", "check", "format")
@@ -58,35 +59,44 @@ _ENV_SECTION_HEADER_PATTERN = re.compile(r"^#\s*──+\s*([A-Z][A-Z0-9 /]*[A-Z0
 _ENV_VAR_PATTERN = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
 
 
+@dataclass(frozen=True)
+class ExecutionFacts:
+    """Everything extracted from a repo's metadata that EXECUTION.md reports."""
+
+    package_scripts: dict[str, str]
+    make_targets: list[str]
+    pyproject_scripts: dict[str, str]
+    workflows: list[dict[str, object]]
+    migration_paths: list[str]
+    migration_hints: list[str]
+    compose_files: list[dict[str, object]]
+    required_env: list[tuple[str, str]]
+    env_var_count: int
+
+
+def _read_facts(repo: Path) -> ExecutionFacts:
+    """Read every metadata source the report draws on."""
+    migration_paths, migration_hints = _read_migrations(repo)
+    env_example = repo / ".env-example"
+    return ExecutionFacts(
+        package_scripts=_read_package_scripts(repo / "package.json"),
+        make_targets=_read_make_targets(repo / "Makefile"),
+        pyproject_scripts=_read_pyproject_scripts(repo / "pyproject.toml"),
+        workflows=_read_workflows(repo / ".github" / "workflows"),
+        migration_paths=migration_paths,
+        migration_hints=migration_hints,
+        compose_files=_read_compose_files(repo),
+        required_env=_read_required_env(env_example),
+        env_var_count=_read_env_var_count(env_example),
+    )
+
+
 def generate(repo_path: str) -> None:
     """Generate <OUT_DIR>/EXECUTION.md for the target repository."""
     repo = Path(repo_path)
     output = repo / config.OUT_DIR / "EXECUTION.md"
     output.parent.mkdir(parents=True, exist_ok=True)
-
-    package_scripts = _read_package_scripts(repo / "package.json")
-    make_targets = _read_make_targets(repo / "Makefile")
-    pyproject_scripts = _read_pyproject_scripts(repo / "pyproject.toml")
-    workflows = _read_workflows(repo / ".github" / "workflows")
-    migration_paths, migration_hints = _read_migrations(repo)
-    compose_files = _read_compose_files(repo)
-    env_example = repo / ".env-example"
-    required_env = _read_required_env(env_example)
-    env_var_count = _read_env_var_count(env_example)
-
-    output.write_text(
-        _render_markdown(
-            package_scripts=package_scripts,
-            make_targets=make_targets,
-            pyproject_scripts=pyproject_scripts,
-            workflows=workflows,
-            migration_paths=migration_paths,
-            migration_hints=migration_hints,
-            compose_files=compose_files,
-            required_env=required_env,
-            env_var_count=env_var_count,
-        )
-    )
+    output.write_text(_render_markdown(_read_facts(repo)))
     print(f"Execution: {output}")
 
 
@@ -125,6 +135,35 @@ def _read_make_targets(path: Path) -> list[str]:
     return targets
 
 
+def _poetry_scripts(data: dict[str, object]) -> dict[str, str]:
+    """[tool.poetry.scripts]: entry points as strings, or `{callable = ...}` tables."""
+    raw = data.get("tool", {}).get("poetry", {}).get("scripts", {})
+    if not isinstance(raw, dict):
+        return {}
+    scripts: dict[str, str] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str):
+            continue
+        if isinstance(value, str):
+            scripts[name] = value
+        elif isinstance(value, dict) and isinstance(value.get("callable"), str):
+            scripts[name] = f"callable:{value['callable']}"
+    return scripts
+
+
+def _poe_scripts(data: dict[str, object]) -> dict[str, str]:
+    """[tool.poe.tasks], keyed `poe:<name>`, each flattened to one shell command."""
+    raw = data.get("tool", {}).get("poe", {}).get("tasks", {})
+    if not isinstance(raw, dict):
+        return {}
+    scripts: dict[str, str] = {}
+    for name, value in raw.items():
+        normalized = _normalize_poe_task(value) if isinstance(name, str) else None
+        if normalized:
+            scripts[f"poe:{name}"] = normalized
+    return scripts
+
+
 def _read_pyproject_scripts(path: Path) -> dict[str, str]:
     """Collect runnable script/task definitions from common pyproject sections."""
     if not path.exists():
@@ -134,27 +173,10 @@ def _read_pyproject_scripts(path: Path) -> dict[str, str]:
     except tomllib.TOMLDecodeError:
         return {}
 
-    scripts: dict[str, str] = {}
     project_scripts = data.get("project", {}).get("scripts", {})
-    if isinstance(project_scripts, dict):
-        scripts.update(_string_dict(project_scripts))
-
-    poetry_scripts = data.get("tool", {}).get("poetry", {}).get("scripts", {})
-    if isinstance(poetry_scripts, dict):
-        for k, v in poetry_scripts.items():
-            if isinstance(k, str):
-                if isinstance(v, str):
-                    scripts[k] = v
-                elif isinstance(v, dict) and isinstance(v.get("callable"), str):
-                    scripts[k] = f"callable:{v['callable']}"
-
-    poe_tasks = data.get("tool", {}).get("poe", {}).get("tasks", {})
-    if isinstance(poe_tasks, dict):
-        for k, v in poe_tasks.items():
-            if isinstance(k, str):
-                normalized = _normalize_poe_task(v)
-                if normalized:
-                    scripts[f"poe:{k}"] = normalized
+    scripts = _string_dict(project_scripts) if isinstance(project_scripts, dict) else {}
+    scripts.update(_poetry_scripts(data))
+    scripts.update(_poe_scripts(data))
     return scripts
 
 
@@ -187,6 +209,57 @@ def _matches_script_keyword(name: str) -> bool:
     return any(token in _SCRIPT_KEYWORDS for token in tokens)
 
 
+def _workflow_name(line: str) -> str | None:
+    """The workflow's display name when `line` is a `name:` key, else None."""
+    match = _WORKFLOW_NAME_PATTERN.match(line)
+    return match.group(1).strip().strip("\"'") if match else None
+
+
+def _read_block_scalar(lines: list[str], start: int, run_indent: int) -> tuple[str, int]:
+    """Read a `|` / `>` block scalar that begins on line `start`.
+
+    Returns (its text with blank lines dropped, index of the first line after the
+    block). The block ends at the first non-blank line indented no deeper than
+    the `run:` key that opened it.
+    """
+    block_lines: list[str] = []
+    i = start
+    while i < len(lines):
+        line = lines[i]
+        if line.strip():
+            if len(line) - len(line.lstrip(" ")) <= run_indent:
+                break
+            block_lines.append(line.strip())
+        i += 1
+    return "\n".join(block_lines), i
+
+
+def _read_run_command(lines: list[str], i: int, run_match: re.Match[str]) -> tuple[str | None, int]:
+    """The command of the `run:` key at line `i`, and the index to resume scanning from."""
+    run_value = run_match.group(2).strip()
+    if _YAML_BLOCK_SCALAR_PATTERN.match(run_value):
+        return _read_block_scalar(lines, i + 1, len(run_match.group(1)))
+    return run_value or None, i + 1
+
+
+def _scan_workflow(lines: list[str]) -> tuple[str | None, list[str]]:
+    """(workflow name, distinct `run:` commands in file order) from one workflow's lines."""
+    name: str | None = None
+    run_commands: list[str] = []
+    i = 0
+    while i < len(lines):
+        if name is None:
+            name = _workflow_name(lines[i])
+        run_match = _WORKFLOW_RUN_PATTERN.match(lines[i])
+        if not run_match:
+            i += 1
+            continue
+        cmd, i = _read_run_command(lines, i, run_match)
+        if cmd and cmd not in run_commands:
+            run_commands.append(cmd)
+    return name, run_commands
+
+
 def _read_workflows(dir_path: Path) -> list[dict[str, object]]:
     """Extract workflow names and run commands from GitHub Actions YAML files."""
     if not dir_path.exists():
@@ -194,50 +267,7 @@ def _read_workflows(dir_path: Path) -> list[dict[str, object]]:
 
     workflows: list[dict[str, object]] = []
     for wf in sorted(list(dir_path.glob("*.yml")) + list(dir_path.glob("*.yaml"))):
-        lines = wf.read_text(encoding="utf-8", errors="replace").splitlines()
-        name = None
-        run_commands: list[str] = []
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            if name is None:
-                name_match = _WORKFLOW_NAME_PATTERN.match(line)
-                if name_match:
-                    name = name_match.group(1).strip().strip("\"'")
-
-            run_match = _WORKFLOW_RUN_PATTERN.match(line)
-            if run_match:
-                run_indent = len(run_match.group(1))
-                run_value = run_match.group(2).strip()
-                cmd: str | None
-                consumed_block = False
-                if _YAML_BLOCK_SCALAR_PATTERN.match(run_value):
-                    block_lines: list[str] = []
-                    i += 1
-                    consumed_block = True
-                    while i < len(lines):
-                        next_line = lines[i]
-                        if not next_line.strip():
-                            block_lines.append("")
-                            i += 1
-                            continue
-                        next_indent = len(next_line) - len(next_line.lstrip(" "))
-                        if next_indent <= run_indent:
-                            break
-                        block_lines.append(next_line.strip())
-                        i += 1
-                    cmd = "\n".join(part for part in block_lines if part)
-                else:
-                    cmd = run_value or None
-
-                if cmd and cmd not in run_commands:
-                    run_commands.append(cmd)
-                if not consumed_block:
-                    i += 1
-                continue
-
-            i += 1
-
+        name, run_commands = _scan_workflow(wf.read_text(encoding="utf-8", errors="replace").splitlines())
         workflows.append(
             {
                 "file": str(wf.relative_to(dir_path.parent.parent)),
@@ -256,7 +286,7 @@ def _tracked_directories(repo: Path) -> set[str]:
     back to an os.walk that prunes the same common heavy/vcs dirs when the target
     isn't a git repository at all.
     """
-    result = subprocess.run(["git", "ls-files"], cwd=repo, capture_output=True, text=True)
+    result = git.capture(str(repo), ["ls-files"])
     if result.returncode != 0:
         return _walked_directories(repo)
 
@@ -291,8 +321,8 @@ def _read_migrations(repo: Path) -> tuple[list[str], list[str]]:
     return migration_paths, hints
 
 
-def _read_compose_services(path: Path) -> list[dict[str, object]]:
-    """Extract service name, image/build, volumes, and depends_on from one compose file.
+class _ComposeReader:
+    """Line-by-line state machine over a compose file's `services:` block.
 
     Indent-agnostic: the unit is detected from the first service line under
     `services:` (service = 1 unit, its keys = 2 units, list items = 3+ units), so
@@ -300,63 +330,68 @@ def _read_compose_services(path: Path) -> list[dict[str, object]]:
     (PyYAML) would be the only dependency of its kind in this stdlib-only script —
     revisit only if a real repo breaks this line parser.
     """
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    services: list[dict[str, object]] = []
-    current: dict[str, object] | None = None
-    current_key: str | None = None
-    in_services = False
-    unit = 0
-    service_pattern: re.Pattern[str] | None = None
 
-    for line in lines:
+    def __init__(self) -> None:
+        self.services: list[dict[str, object]] = []
+        self._current: dict[str, object] | None = None
+        self._current_key: str | None = None
+        self._in_services = False
+        self._unit = 0
+        self._service_pattern: re.Pattern[str] | None = None
+
+    def feed(self, line: str) -> bool:
+        """Consume one line; False once the `services:` block has ended."""
         if not line.strip() or line.lstrip().startswith("#"):
-            continue
+            return True
         indent = len(line) - len(line.lstrip(" "))
-
         if line.rstrip() == "services:":
-            in_services = True
-            continue
-        if not in_services:
-            continue
+            self._in_services = True
+            return True
+        if not self._in_services:
+            return True
         if indent == 0:
             # Back out to a top-level sibling key (volumes:, networks:, ...) — done.
-            break
+            return False
+        if self._service_pattern is None:
+            self._unit = indent
+            self._service_pattern = re.compile(rf"^ {{{indent}}}([A-Za-z0-9_.-]+):\s*$")
+        self._consume(line, indent)
+        return True
 
-        if service_pattern is None:
-            unit = indent
-            service_pattern = re.compile(rf"^ {{{unit}}}([A-Za-z0-9_.-]+):\s*$")
-
-        service_match = service_pattern.match(line) if indent == unit else None
+    def _consume(self, line: str, indent: int) -> None:
+        """Route one in-block line: a new service, one of its keys, or a list item."""
+        service_match = self._service_pattern.match(line) if indent == self._unit else None
         if service_match:
-            current = {"name": service_match.group(1), "image": None, "build": False, "volumes": [], "depends_on": []}
-            services.append(current)
-            current_key = None
-            continue
-        if current is None:
-            continue
-
-        if indent == unit * 2:
-            stripped = line.strip()
-            if stripped == "volumes:":
-                current_key = "volumes"
-            elif stripped == "depends_on:":
-                current_key = "depends_on"
-            elif stripped.startswith("image:"):
-                current["image"] = stripped.removeprefix("image:").strip()
-                current_key = None
-            elif stripped.startswith("build:"):
-                current["build"] = True
-                current_key = None
-            else:
-                current_key = None
-            continue
-
-        if indent >= unit * 3 and current_key in ("volumes", "depends_on"):
+            self._current = {"name": service_match.group(1), "image": None, "build": False, "volumes": [], "depends_on": []}
+            self.services.append(self._current)
+            self._current_key = None
+        elif self._current is None:
+            return
+        elif indent == self._unit * 2:
+            self._current_key = self._read_service_key(line.strip())
+        elif indent >= self._unit * 3 and self._current_key in ("volumes", "depends_on"):
             item_match = _COMPOSE_LIST_ITEM_PATTERN.match(line)
             if item_match:
-                current[current_key].append(item_match.group(1))
+                self._current[self._current_key].append(item_match.group(1))
 
-    return services
+    def _read_service_key(self, stripped: str) -> str | None:
+        """Record image/build on the current service; return the list key to collect next, if any."""
+        if stripped in ("volumes:", "depends_on:"):
+            return stripped.removesuffix(":")
+        if stripped.startswith("image:"):
+            self._current["image"] = stripped.removeprefix("image:").strip()
+        elif stripped.startswith("build:"):
+            self._current["build"] = True
+        return None
+
+
+def _read_compose_services(path: Path) -> list[dict[str, object]]:
+    """Extract service name, image/build, volumes, and depends_on from one compose file."""
+    reader = _ComposeReader()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not reader.feed(line):
+            break
+    return reader.services
 
 
 def _discover_compose_files(repo: Path) -> list[str]:
@@ -412,6 +447,33 @@ def _pyproject_command(name: str) -> str:
     return f"poe {name.removeprefix('poe:')}" if name.startswith("poe:") else name
 
 
+def _canonical_commands(
+    name: str, package_scripts: dict[str, str], make_targets: list[str], pyproject_scripts: dict[str, str]
+) -> list[str]:
+    """Every way the canonical task `name` is invoked in this repo, across the three tools."""
+    commands: list[str] = []
+    if name in package_scripts:
+        commands.append(f"npm run {name}")
+    if name in make_targets:
+        commands.append(f"make {name}")
+    if name in pyproject_scripts:
+        commands.append(_pyproject_command(name))
+    elif f"poe:{name}" in pyproject_scripts:
+        commands.append(_pyproject_command(f"poe:{name}"))
+    return commands
+
+
+def _keyword_commands(
+    package_scripts: dict[str, str], make_targets: list[str], pyproject_scripts: dict[str, str]
+) -> list[str]:
+    """Commands whose names hint at build/test/lint/dev use, in file order per tool."""
+    return [
+        *(f"npm run {name}" for name in package_scripts if _matches_script_keyword(name)),
+        *(f"make {target}" for target in make_targets if _matches_script_keyword(target)),
+        *(_pyproject_command(name) for name in pyproject_scripts if _matches_script_keyword(name)),
+    ]
+
+
 def _quick_commands(
     package_scripts: dict[str, str],
     make_targets: list[str],
@@ -424,135 +486,119 @@ def _quick_commands(
     collected first, in a fixed priority order, then everything else in file
     order until the same cap.
     """
-    commands: list[str] = []
-    seen: set[str] = set()
-
-    def _add(cmd: str) -> None:
-        if cmd not in seen and len(commands) < _MAX_QUICK_COMMANDS:
-            seen.add(cmd)
-            commands.append(cmd)
-
-    for canonical in _CANONICAL_QUICK_COMMANDS:
-        if canonical in package_scripts:
-            _add(f"npm run {canonical}")
-        if canonical in make_targets:
-            _add(f"make {canonical}")
-        if canonical in pyproject_scripts:
-            _add(_pyproject_command(canonical))
-        elif f"poe:{canonical}" in pyproject_scripts:
-            _add(_pyproject_command(f"poe:{canonical}"))
-
-    for name in package_scripts:
-        if _matches_script_keyword(name):
-            _add(f"npm run {name}")
-    for target in make_targets:
-        if _matches_script_keyword(target):
-            _add(f"make {target}")
-    for name in pyproject_scripts:
-        if _matches_script_keyword(name):
-            _add(_pyproject_command(name))
-
-    return commands
+    candidates = [
+        cmd
+        for name in _CANONICAL_QUICK_COMMANDS
+        for cmd in _canonical_commands(name, package_scripts, make_targets, pyproject_scripts)
+    ]
+    candidates.extend(_keyword_commands(package_scripts, make_targets, pyproject_scripts))
+    return list(dict.fromkeys(candidates))[:_MAX_QUICK_COMMANDS]
 
 
-def _render_markdown(
-    *,
-    package_scripts: dict[str, str],
-    make_targets: list[str],
-    pyproject_scripts: dict[str, str],
-    workflows: list[dict[str, object]],
-    migration_paths: list[str],
-    migration_hints: list[str],
-    compose_files: list[dict[str, object]],
-    required_env: list[tuple[str, str]],
-    env_var_count: int,
-) -> str:
-    """Render extracted execution metadata into EXECUTION.md markdown."""
-    lines: list[str] = []
-    lines.append("# Execution Knowledge")
+def _render_service(service: dict[str, object]) -> list[str]:
+    """Markdown bullets for one compose service."""
+    base = f"image `{service['image']}`" if service["image"] else "built from `build:`"
+    lines = [f"- **{service['name']}** — {base}"]
+    if service["depends_on"]:
+        lines.append(f"  - depends on: {', '.join(service['depends_on'])}")
+    if service["volumes"]:
+        lines.append("  - mounts:")
+        lines.extend(f"    - `{volume}`" for volume in service["volumes"])
+    return lines
+
+
+def _render_compose(compose_files: list[dict[str, object]]) -> list[str]:
+    """The Container Runtime section; empty when the repo has no compose files."""
+    if not compose_files:
+        return []
+    lines = ["## Container Runtime"]
+    for entry in compose_files:
+        file_name = str(entry["file"])
+        lines.extend(["", f"### `{file_name}`"])
+        for service in entry["services"]:
+            lines.extend(_render_service(service))
+        lines.extend(["", f"Run pattern: `docker compose -f {file_name} run --rm <service> <command>`"])
     lines.append("")
-    lines.append("_Generated by 2brain from repository metadata (scripts, CI, migrations)._")
-    lines.append("")
+    return lines
 
-    if compose_files:
-        lines.append("## Container Runtime")
-        for entry in compose_files:
-            file_name = str(entry["file"])
-            services = entry["services"]
-            lines.append("")
-            lines.append(f"### `{file_name}`")
-            for service in services:
-                name = service["name"]
-                base = f"image `{service['image']}`" if service["image"] else "built from `build:`"
-                lines.append(f"- **{name}** — {base}")
-                if service["depends_on"]:
-                    lines.append(f"  - depends on: {', '.join(service['depends_on'])}")
-                if service["volumes"]:
-                    lines.append("  - mounts:")
-                    for volume in service["volumes"]:
-                        lines.append(f"    - `{volume}`")
-            lines.append("")
-            lines.append(f"Run pattern: `docker compose -f {file_name} run --rm <service> <command>`")
-        lines.append("")
 
+def _render_env(required_env: list[tuple[str, str]], env_var_count: int) -> list[str]:
+    """The Required Environment section: the REQUIRED vars, else a count pointer, else nothing."""
     if required_env:
-        lines.append("## Required Environment (.env-example)")
-        for var, default in required_env:
-            lines.append(f"- `{var}={default}`" if default else f"- `{var}`")
-        lines.append("")
+        body = [f"- `{var}={default}`" if default else f"- `{var}`" for var, default in required_env]
     elif env_var_count:
-        lines.append("## Required Environment (.env-example)")
-        lines.append(f"- `.env-example` defines {env_var_count} variables — copy it to `.env`.")
-        lines.append("")
-
-    quick = _quick_commands(package_scripts, make_targets, pyproject_scripts)
-    lines.append("## Quick Commands")
-    if quick:
-        lines.extend(f"- `{cmd}`" for cmd in quick)
+        body = [f"- `.env-example` defines {env_var_count} variables — copy it to `.env`."]
     else:
-        lines.append("- No obvious build/test/lint/dev commands detected.")
-    lines.append("")
+        return []
+    return ["## Required Environment (.env-example)", *body, ""]
 
-    lines.append("## Project Scripts")
-    if package_scripts:
+
+def _render_quick(facts: ExecutionFacts) -> list[str]:
+    """The Quick Commands section."""
+    quick = _quick_commands(facts.package_scripts, facts.make_targets, facts.pyproject_scripts)
+    body = [f"- `{cmd}`" for cmd in quick] or ["- No obvious build/test/lint/dev commands detected."]
+    return ["## Quick Commands", *body, ""]
+
+
+def _render_scripts(facts: ExecutionFacts) -> list[str]:
+    """The Project Scripts section, one subsection per tool that defines any."""
+    lines = ["## Project Scripts"]
+    if facts.package_scripts:
         lines.append("### package.json")
-        for name, command in package_scripts.items():
-            lines.append(f"- `{name}` → `{command}`")
-    if make_targets:
+        lines.extend(f"- `{name}` → `{command}`" for name, command in facts.package_scripts.items())
+    if facts.make_targets:
         lines.append("### Makefile")
-        lines.extend(f"- `{target}`" for target in make_targets)
-    if pyproject_scripts:
+        lines.extend(f"- `{target}`" for target in facts.make_targets)
+    if facts.pyproject_scripts:
         lines.append("### pyproject.toml")
-        for name, command in pyproject_scripts.items():
-            lines.append(f"- `{name}` → `{command}`")
-    if not package_scripts and not make_targets and not pyproject_scripts:
+        lines.extend(f"- `{name}` → `{command}`" for name, command in facts.pyproject_scripts.items())
+    if not (facts.package_scripts or facts.make_targets or facts.pyproject_scripts):
         lines.append("- No script metadata detected.")
     lines.append("")
+    return lines
 
-    lines.append("## CI Workflows")
-    if workflows:
-        for wf in workflows:
-            file_name = str(wf.get("file") or "unknown-workflow")
-            label = wf.get("name") or file_name
-            lines.append(f"- `{file_name}` — {label}")
-            run_commands = wf.get("run_commands", [])
-            if run_commands:
-                for cmd in run_commands:
-                    display_cmd = cmd.replace("\n", " ⏎ ")
-                    lines.append(f"  - `run: {display_cmd}`")
-    else:
-        lines.append("- No GitHub Actions workflows detected.")
-    lines.append("")
 
-    lines.append("## Migrations")
-    if migration_paths:
+def _render_workflow(workflow: dict[str, object]) -> list[str]:
+    """Markdown bullets for one CI workflow and its run commands."""
+    file_name = str(workflow.get("file") or "unknown-workflow")
+    lines = [f"- `{file_name}` — {workflow.get('name') or file_name}"]
+    lines.extend(f"  - `run: {cmd.replace(chr(10), ' ⏎ ')}`" for cmd in workflow.get("run_commands", []))
+    return lines
+
+
+def _render_workflows(workflows: list[dict[str, object]]) -> list[str]:
+    """The CI Workflows section."""
+    body = [line for wf in workflows for line in _render_workflow(wf)] or ["- No GitHub Actions workflows detected."]
+    return ["## CI Workflows", *body, ""]
+
+
+def _render_migrations(paths: list[str], hints: list[str]) -> list[str]:
+    """The Migrations section."""
+    lines = ["## Migrations"]
+    if paths:
         lines.append("### Migration directories")
-        lines.extend(f"- `{path}`" for path in migration_paths)
-    if migration_hints:
+        lines.extend(f"- `{path}`" for path in paths)
+    if hints:
         lines.append("### Tool hint files")
-        lines.extend(f"- `{path}`" for path in migration_hints)
-    if not migration_paths and not migration_hints:
+        lines.extend(f"- `{path}`" for path in hints)
+    if not paths and not hints:
         lines.append("- No migration directories or common migration tool files detected.")
     lines.append("")
+    return lines
 
+
+def _render_markdown(facts: ExecutionFacts) -> str:
+    """Render extracted execution metadata into EXECUTION.md markdown."""
+    lines = [
+        "# Execution Knowledge",
+        "",
+        "_Generated by 2brain from repository metadata (scripts, CI, migrations)._",
+        "",
+        *_render_compose(facts.compose_files),
+        *_render_env(facts.required_env, facts.env_var_count),
+        *_render_quick(facts),
+        *_render_scripts(facts),
+        *_render_workflows(facts.workflows),
+        *_render_migrations(facts.migration_paths, facts.migration_hints),
+    ]
     return "\n".join(lines)

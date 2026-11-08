@@ -1,89 +1,144 @@
 """
 LLM provider adapters.
 
-call_llm() is the only public function — everything else is private (_underscore).
+call_llm() is the only public entry point — everything else is private (_underscore).
 It dispatches to the right adapter via _ADAPTERS, a dict defined at the bottom of
 this file. To add a new provider: write a _call_X function, add it to _ADAPTERS below.
 Then use it via a preset in .env: PRESET_X=yourprovider:some-model
 
-config.PROVIDER and config.MODEL are read at call time (not import time) so that
-runtime overrides via --preset take effect.
+The provider and model travel with each call as an LlmTarget. Nothing here reads
+or writes module-level state, so two layers can run on different models in one
+process without stepping on each other.
 """
+import json
 import os
+import re
+import subprocess
+import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 
-# Import the module object so runtime mutations to config.PROVIDER / config.MODEL are visible.
 from shared import config
-from shared.config import (  # these never change at runtime
+from shared.config import (
     CLAUDE_CODE_TIMEOUT,
     COPILOT_CLI_TIMEOUT,
     OLLAMA_NUM_CTX,
     OLLAMA_TIMEOUT,
     OLLAMA_URL,
 )
-from shared.utils import die
+from shared.utils import UserError
 
 # Hard cap on response length in tokens, shared by every provider so behavior is
 # identical regardless of backend (1 token ≈ 0.75 words).
 _MAX_TOKENS = 4096
 
 
-def call_llm(prompt: str) -> str:
-    """Dispatch the prompt to the configured provider and return the response."""
-    adapter = _ADAPTERS.get(config.PROVIDER, _call_ollama)
-    return adapter(prompt)
+@dataclass(frozen=True)
+class LlmTarget:
+    """Which provider and model a call runs on. Immutable: a fallback is a new value."""
+
+    provider: str
+    model: str
 
 
-def _fallback_to_local(reason: str) -> bool:
-    """Warn about a missing credential and offer to fall back to the local `fast` preset."""
-    import sys
-    fallback_provider, fallback_model = config.PRESETS.get("fast", ("ollama", "qwen3:8b"))
-    print(f"\nWarning  : {reason}")
-    if not sys.stdin.isatty():
-        # Non-interactive (piped / CI): auto-fall back without prompting.
-        print(f"Auto     : falling back to {fallback_provider}:{fallback_model}")
-        config.PROVIDER = fallback_provider
-        config.MODEL = fallback_model
-        return True
-    try:
-        answer = input(f"Use local fallback ({fallback_provider}:{fallback_model}) instead? [Y/n] ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
-    if answer in ("", "y", "yes"):
-        config.PROVIDER = fallback_provider
-        config.MODEL = fallback_model
-        print(f"Switched : using {fallback_provider}:{fallback_model}")
-        return True
-    return False
+class LlmError(UserError):
+    """An LLM call failed in a way the user should read about (missing CLI, bad exit, timeout)."""
 
 
-def _require_credential_or_die(reason: str, prompt: str) -> str:
-    """Handle a missing provider credential: fall back to local Ollama or exit.
+class MissingCredential(LlmError):
+    """The target's provider has no usable credential. Carries the user-facing reason."""
 
-    Returns the local Ollama response when the fallback is accepted (interactively
-    or automatically in non-interactive sessions); otherwise die()s with `reason`.
-    Shared by every cloud adapter so the missing-key behavior is identical.
+
+# Token env vars the Copilot CLI reads, in the order it checks them. A fine-grained
+# PAT (github_pat_...) with the account-level "Copilot Requests" permission is
+# required — classic ghp_ tokens are NOT accepted.
+_COPILOT_TOKEN_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+
+# Why each credentialed provider can't run, keyed by provider. The check is the
+# env var(s) that must be non-empty; the text is what the user is told.
+_CREDENTIAL_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "copilot-cli": _COPILOT_TOKEN_ENV_KEYS,
+}
+_CREDENTIAL_HELP: dict[str, str] = {
+    "anthropic": "ANTHROPIC_API_KEY not set — add it to .env",
+    "openai": (
+        "OPENAI_API_KEY not set — add it to .env. Get a key from one of:\n"
+        "  • OpenAI:            https://platform.openai.com/api-keys  (leave OPENAI_BASE_URL empty)\n"
+        "  • Azure AI Foundry:  https://ai.azure.com  (set OPENAI_BASE_URL to your deployment URL)\n"
+        "Note: GitHub Models is retired and GitHub Copilot is not an OpenAI-compatible API."
+    ),
+    "copilot-cli": (
+        "No Copilot token found — set COPILOT_GITHUB_TOKEN in .env to a "
+        "fine-grained PAT (github_pat_...) with the account-level "
+        '"Copilot Requests" permission. Classic ghp_ tokens are not accepted.'
+    ),
+}
+
+
+def credential_problem(provider: str) -> str | None:
+    """Why `provider` can't run for lack of a credential, or None when it can (or needs none)."""
+    keys = _CREDENTIAL_ENV_KEYS.get(provider)
+    if keys is None or any(os.getenv(key) for key in keys):
+        return None
+    return _CREDENTIAL_HELP[provider]
+
+
+def local_fallback_target() -> LlmTarget:
+    """The local target used when a cloud credential is missing: the `fast` preset, else Ollama."""
+    return LlmTarget(*config.PRESETS.get("fast", ("ollama", "qwen3:8b")))
+
+
+def _fallback_target(reason: str) -> LlmTarget:
+    """Pure choice of where to fall back to; `reason` is why, for the caller to show.
+
+    Kept separate from call_llm so the decision can change (or be prompted at the
+    CLI edge, see shared.cli.confirm_fallback) without touching the retry loop.
     """
-    if _fallback_to_local(reason):
-        return _call_ollama(prompt)
-    die(reason)
+    del reason
+    return local_fallback_target()
+
+
+def call_llm(prompt: str, target: LlmTarget) -> tuple[str, LlmTarget]:
+    """Dispatch the prompt to `target`'s provider; return (response, target actually used).
+
+    A missing credential falls back to the local target and retries once. The
+    returned target is the fallback in that case, so the caller passes it to later
+    calls instead of re-discovering the same missing key on each one.
+    """
+    adapter = _ADAPTERS.get(target.provider, _call_ollama)
+    try:
+        return adapter(prompt, target.model), target
+    except MissingCredential as exc:
+        fallback = _fallback_target(str(exc))
+        print(f"\nWarning  : {exc}")
+        print(f"Auto     : falling back to {fallback.provider}:{fallback.model}")
+        return _ADAPTERS.get(fallback.provider, _call_ollama)(prompt, fallback.model), fallback
+
+
+def _require_credential(provider: str) -> None:
+    """Raise MissingCredential when `provider` has no credential configured."""
+    problem = credential_problem(provider)
+    if problem:
+        raise MissingCredential(problem)
 
 
 # --- Adapters ----------------------------------------------------------------
 # Leading underscore = private. Don't call these directly from other modules.
-# Each does a lazy import — the provider's library is only loaded if actually used,
-# so missing packages don't crash the script when using a different provider.
+# Each does a lazy import where the library is optional — a missing package only
+# matters when that provider is actually used.
 
-def _call_ollama(prompt: str) -> str:
+def _call_ollama(prompt: str, model: str) -> str:
     import requests
     try:
         # requests.post() sends an HTTP POST to the Ollama REST API.
         # json= serialises the dict to JSON and sets Content-Type: application/json automatically.
+        # https://requests.readthedocs.io/en/latest/api/#requests.post
         res = requests.post(
             f"{OLLAMA_URL}/api/generate",  # native Ollama endpoint (NOT OpenAI-compatible)
             json={
-                "model": config.MODEL,        # read at call time — reflects runtime overrides
+                "model": model,
                 "prompt": prompt,
                 "stream": False,              # wait for the full response, not token-by-token
                 "options": {"num_ctx": OLLAMA_NUM_CTX},
@@ -94,8 +149,8 @@ def _call_ollama(prompt: str) -> str:
         res.raise_for_status()
         # res.json() parses the JSON response body into a Python dict
         return res.json()["response"]
-    except requests.exceptions.ConnectionError:
-        die(
+    except requests.exceptions.ConnectionError as exc:
+        raise LlmError(
             f"Cannot reach Ollama at {OLLAMA_URL}.\n"
             "  • If you meant to use a cloud model, pick a cloud preset instead, e.g.:\n"
             "      REPO_PRESET_GRAPH=deep  (with OPENAI_API_KEY set in .env)\n"
@@ -103,25 +158,24 @@ def _call_ollama(prompt: str) -> str:
             "  • If you really want local Ollama, it must be running with the model pulled:\n"
             "      docker compose -f docker-compose.windows.yml up -d ollama\n"
             "    (note: local Ollama needs a machine with a supported GPU)."
-        )
-    except requests.exceptions.HTTPError as e:
-        die(f"Ollama returned HTTP {e.response.status_code}")
+        ) from exc
+    except requests.exceptions.HTTPError as exc:
+        raise LlmError(f"Ollama returned HTTP {exc.response.status_code}") from exc
 
 
-def _call_anthropic(prompt: str) -> str:
+def _call_anthropic(prompt: str, model: str) -> str:
     try:
         import anthropic
-    except ImportError:
-        die("anthropic package not installed — run: pip install anthropic")
+    except ImportError as exc:
+        raise LlmError("anthropic package not installed — run: pip install anthropic") from exc
 
-    key = os.getenv("ANTHROPIC_API_KEY")
-    if not key:
-        return _require_credential_or_die("ANTHROPIC_API_KEY not set — add it to .env", prompt)
+    _require_credential("anthropic")
 
     # anthropic.Anthropic() creates a stateless API client; the key is sent as a header on each request
-    client = anthropic.Anthropic(api_key=key)
+    # https://docs.anthropic.com/en/api/client-sdks
+    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
     msg = client.messages.create(
-        model=config.MODEL,
+        model=model,
         max_tokens=_MAX_TOKENS,   # Anthropic requires an explicit cap
         messages=[{"role": "user", "content": prompt}],
     )
@@ -129,28 +183,20 @@ def _call_anthropic(prompt: str) -> str:
     return msg.content[0].text
 
 
-def _call_openai(prompt: str) -> str:
+def _call_openai(prompt: str, model: str) -> str:
     try:
         from openai import OpenAI
-    except ImportError:
-        die("openai package not installed — run: pip install openai")
+    except ImportError as exc:
+        raise LlmError("openai package not installed — run: pip install openai") from exc
 
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        reason = (
-            "OPENAI_API_KEY not set — add it to .env. Get a key from one of:\n"
-            "  • OpenAI:            https://platform.openai.com/api-keys  (leave OPENAI_BASE_URL empty)\n"
-            "  • Azure AI Foundry:  https://ai.azure.com  (set OPENAI_BASE_URL to your deployment URL)\n"
-            "Note: GitHub Models is retired and GitHub Copilot is not an OpenAI-compatible API."
-        )
-        return _require_credential_or_die(reason, prompt)
+    _require_credential("openai")
 
     # base_url lets the OpenAI client talk to any OpenAI-compatible server, not just api.openai.com
     # (e.g. GitHub Models, Azure OpenAI, vLLM, LM Studio)
     base_url = os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-    client = OpenAI(api_key=key, base_url=base_url)
+    client = OpenAI(api_key=os.environ["OPENAI_API_KEY"], base_url=base_url)
     res = client.chat.completions.create(
-        model=config.MODEL,
+        model=model,
         max_tokens=_MAX_TOKENS,   # keep the response cap identical across providers
         messages=[{"role": "user", "content": prompt}],
     )
@@ -158,44 +204,44 @@ def _call_openai(prompt: str) -> str:
     return res.choices[0].message.content
 
 
-def _call_claude_code(prompt: str) -> str:
+def _run_cli(cmd: list[str], *, name: str, hint: str, timeout: int, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a provider CLI, turning "not installed" and "too slow" into LlmError.
+
+    Exit-code handling stays with each adapter: the copilot one has to tell an
+    auth failure from any other non-zero exit.
+    https://docs.python.org/3/library/subprocess.html#subprocess.run
+    """
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    except FileNotFoundError as exc:
+        raise LlmError(f"{name} CLI not found on PATH — {hint}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LlmError(f"{name} CLI timed out after {timeout}s") from exc
+
+
+def _call_claude_code(prompt: str, model: str) -> str:
     """Route through the `claude` CLI instead of the Anthropic API.
 
     Uses whatever Claude Code login/subscription is active on this machine —
     no ANTHROPIC_API_KEY needed, no per-token API billing. Trade-off: spawns a
     fresh CLI process per call and is slower than a direct API request.
     """
-    import json
-    import subprocess
-
-    try:
-        res = subprocess.run(
-            ["claude", "-p", prompt, "--model", config.MODEL, "--output-format", "json"],
-            capture_output=True,
-            text=True,
-            timeout=CLAUDE_CODE_TIMEOUT,
-        )
-    except FileNotFoundError:
-        die("claude CLI not found on PATH — install Claude Code: https://docs.claude.com/claude-code")
-    except subprocess.TimeoutExpired:
-        die(f"claude CLI timed out after {CLAUDE_CODE_TIMEOUT}s")
-
+    res = _run_cli(
+        ["claude", "-p", prompt, "--model", model, "--output-format", "json"],
+        name="claude",
+        hint="install Claude Code: https://docs.claude.com/claude-code",
+        timeout=CLAUDE_CODE_TIMEOUT,
+    )
     if res.returncode != 0:
-        die(f"claude CLI exited {res.returncode}: {res.stderr.strip()}")
+        raise LlmError(f"claude CLI exited {res.returncode}: {res.stderr.strip()}")
 
     try:
         return json.loads(res.stdout)["result"]
-    except (json.JSONDecodeError, KeyError):
-        die("claude CLI returned unexpected output — could not parse 'result' field")
+    except (json.JSONDecodeError, KeyError) as exc:
+        raise LlmError("claude CLI returned unexpected output — could not parse 'result' field") from exc
 
 
-# Token env vars the Copilot CLI reads, in the order it checks them. A fine-grained
-# PAT (github_pat_...) with the account-level "Copilot Requests" permission is
-# required — classic ghp_ tokens are NOT accepted.
-_COPILOT_TOKEN_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
-
-
-def _call_copilot_cli(prompt: str) -> str:
+def _call_copilot_cli(prompt: str, model: str) -> str:
     """Route through the `copilot` CLI instead of a paid API key.
 
     Uses the GitHub Copilot subscription behind the token in COPILOT_GITHUB_TOKEN
@@ -209,22 +255,11 @@ def _call_copilot_cli(prompt: str) -> str:
     instructions. With no tools exposed there is nothing to approve, so the
     non-interactive call cannot hang waiting for a confirmation prompt.
     """
-    import re
-    import subprocess
-    import tempfile
-
-    token = next((os.getenv(k) for k in _COPILOT_TOKEN_ENV_KEYS if os.getenv(k)), None)
-    if not token:
-        reason = (
-            "No Copilot token found — set COPILOT_GITHUB_TOKEN in .env to a "
-            "fine-grained PAT (github_pat_...) with the account-level "
-            '"Copilot Requests" permission. Classic ghp_ tokens are not accepted.'
-        )
-        return _require_credential_or_die(reason, prompt)
+    _require_credential("copilot-cli")
 
     cmd = [
         "copilot", "-p", prompt,
-        "--model", config.MODEL,          # e.g. "auto" lets Copilot pick a model
+        "--model", model,                 # e.g. "auto" lets Copilot pick a model
         "--silent",                       # print only the agent response (for scripting)
         "--no-color",
         "--log-level", "none",
@@ -232,38 +267,31 @@ def _call_copilot_cli(prompt: str) -> str:
         "--disable-builtin-mcps",         # no GitHub MCP round-trips
         "--no-custom-instructions",       # ignore the target repo's AGENTS.md / CLAUDE.md
     ]
-
-    try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=COPILOT_CLI_TIMEOUT,
-            cwd=tempfile.gettempdir(),    # never let it scan the target repo
-        )
-    except FileNotFoundError:
-        die("copilot CLI not found on PATH — install it: npm install -g @github/copilot (needs Node 22+)")
-    except subprocess.TimeoutExpired:
-        die(f"copilot CLI timed out after {COPILOT_CLI_TIMEOUT}s")
+    res = _run_cli(
+        cmd,
+        name="copilot",
+        hint="install it: npm install -g @github/copilot (needs Node 22+)",
+        timeout=COPILOT_CLI_TIMEOUT,
+        cwd=tempfile.gettempdir(),        # never let it scan the target repo
+    )
 
     if res.returncode != 0:
         stderr = res.stderr.strip()
-        # An expired/missing/wrong-scope token surfaces as an auth error — offer fallback.
-        is_auth_error = "authentic" in stderr.lower() or "no authentication" in stderr.lower()
-        if is_auth_error and _fallback_to_local(f"copilot CLI authentication failed: {stderr}"):
-            return _call_ollama(prompt)
-        die(f"copilot CLI exited {res.returncode}: {stderr}")
+        # An expired/missing/wrong-scope token surfaces as an auth error — let call_llm fall back.
+        if "authentic" in stderr.lower() or "no authentication" in stderr.lower():
+            raise MissingCredential(f"copilot CLI authentication failed: {stderr}")
+        raise LlmError(f"copilot CLI exited {res.returncode}: {stderr}")
 
     text = re.sub(r"\x1b\[[0-9;]*m", "", res.stdout).strip()
     if not text:
-        die("copilot CLI returned an empty response")
+        raise LlmError("copilot CLI returned an empty response")
     return text
 
 
 # Dispatch table — maps provider names to their adapter functions.
 # Defined here (after the functions) so all names are already in scope.
 # Add a new provider by adding one line here + a _call_X function above.
-_ADAPTERS: dict[str, Callable[[str], str]] = {
+_ADAPTERS: dict[str, Callable[[str, str], str]] = {
     "ollama":      _call_ollama,
     "anthropic":   _call_anthropic,
     "openai":      _call_openai,

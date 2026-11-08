@@ -8,6 +8,14 @@ from datetime import UTC, datetime
 from typing import NoReturn
 
 
+class UserError(Exception):
+    """A failure to report to the user as a message, not a bug to trace.
+
+    Library code raises this (or a subclass) instead of calling die(), so it stays
+    testable and reusable. Only the CLI entry points turn it into an exit.
+    """
+
+
 def die(msg: str) -> NoReturn:
     """Print an error and exit immediately.
 
