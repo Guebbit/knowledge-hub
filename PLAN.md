@@ -231,3 +231,9 @@ Not yet checked: languages other than TypeScript, and the Python and Markdown no
 - `source_location` is a string like `"L42"`. File-level nodes have `metadata.kind == "file"` and label = filename; they are excluded.
 - Gate implemented in `llm_wiki.trusted_declarations`: commit == HEAD and file not in `git status --porcelain -z`. Extra tripwire in `signature.py`: if the line at a node's location does not contain the label's identifier, the whole file falls back to the content hash.
 - Not verified on a real graphify run in this session (container not started): non-TypeScript languages fall back via the tripwire when labels do not appear on the declaration line.
+
+### 2B status (worker)
+
+- `validate.py` implements all four checks; `llm_wiki._ENFORCED_KINDS` enforces only STRUCTURE and SYMBOL. RELATIONSHIP and EMPTY_SECTION run in `validate_page` but do not trigger a correction round: not tuned against a real model/repo overnight (no Ollama run done).
+- To check on the morning run: false positives from SYMBOL, e.g. a model backticking a language type or keyword (`Promise`, `void`) that does not occur in the file. Watch the `corrected`/`unresolved` counts in the `LLM Wiki :` summary line. If they are high on good pages, loosen `check_symbols` before enforcing more.
+- Unresolved pages are kept and warned about, per the plan's decision.

@@ -9,6 +9,7 @@ records every prompt it sees.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -21,16 +22,31 @@ from shared.providers import LlmTarget
 _TARGET = LlmTarget("test", "model-a")
 
 
-class FakeLlm:
-    """Stands in for call_llm in a generator module; records prompts."""
+_PAGE_FOR = re.compile(r"wiki page for the file `([^`]+)`")
 
-    def __init__(self, reply: str = "A body.\n") -> None:
+_VALID_PAGE = (
+    "# {path}\n\n## Purpose\nDoes one small thing for the tests.\n\n"
+    "## Key elements\n- nothing named here\n\n## Relationships\nStands alone in the fixture.\n"
+)
+
+
+class FakeLlm:
+    """Stands in for call_llm in a generator module; records prompts.
+
+    Page prompts get a page that passes validation unless `reply` is given, so
+    tests that are not about validation never trigger a correction round.
+    """
+
+    def __init__(self, reply: str | None = None) -> None:
         self.reply = reply
         self.prompts: list[str] = []
 
     def __call__(self, prompt: str, target: LlmTarget):
         self.prompts.append(prompt)
-        return self.reply, target
+        if self.reply is not None:
+            return self.reply, target
+        page = _PAGE_FOR.search(prompt)
+        return (_VALID_PAGE.format(path=page.group(1)) if page else "A body.\n"), target
 
 
 def _make_repo(root: Path) -> None:

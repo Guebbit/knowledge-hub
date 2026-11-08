@@ -29,13 +29,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
 from repo import git
 from repo.scope import Scope
 from repo.signature import Declaration, signature_of
+from repo.validate import CheckKind, Problem, correction_prompt, format_problems, validate_page
 from repo.vault import repo_display_name
 from shared import config
 from shared.config import GENERATED_DIR_PREFIXES
@@ -54,6 +55,13 @@ _FRONTMATTER_KEYS = ("source", "sha256", "signature", "generated_at", "model")
 _GRAPH_JSON_SUBPATH = Path(config.GRAPH_JSON)
 
 _NEIGHBOR_HOPS = 2
+# Correction rounds after a page fails validation. One: a second round rarely
+# fixes what the first did not, and each is a full LLM call.
+_MAX_CORRECTIONS = 1
+# Problem kinds that earn a correction round. Relationship and empty-section
+# checks run but are not enforced until tuned on a real repo: a false positive
+# costs an LLM call per page.
+_ENFORCED_KINDS = frozenset({CheckKind.STRUCTURE, CheckKind.SYMBOL})
 _MAX_FILE_CHARS = 12000
 _MAX_NEIGHBORS_IN_PROMPT = 15
 _MAX_OVERVIEW_FILES = 60
@@ -456,16 +464,43 @@ def _model_label(target: LlmTarget) -> str:
     return f"{target.provider}:{target.model}"
 
 
-def _generate_page(repo: Path, rel_path: str, neighbors: set[str], target: LlmTarget) -> tuple[str, LlmTarget]:
-    """Ask the LLM for one wiki page; return its Markdown body and the target that answered."""
-    neighbor_lines = "\n".join(f"- {n}" for n in sorted(neighbors)[:_MAX_NEIGHBORS_IN_PROMPT]) or "- (none)"
-    prompt = _PAGE_PROMPT.format(
-        rel_path=rel_path,
-        neighbors=neighbor_lines,
-        content=_read_truncated(repo / rel_path),
-    )
+@dataclass(frozen=True)
+class PageResult:
+    """A generated page body, the target that answered, and how validation went."""
+
+    body: str
+    target: LlmTarget
+    corrected: bool
+    # Problems still present after the last allowed correction; empty for a good page.
+    unresolved: list[Problem]
+
+
+def _enforced(problems: list[Problem]) -> list[Problem]:
+    """The subset of problems that justify a correction round."""
+    return [p for p in problems if p.kind in _ENFORCED_KINDS]
+
+
+def _generate_page(repo: Path, rel_path: str, neighbors: set[str], target: LlmTarget) -> PageResult:
+    """Ask the LLM for one wiki page, then validate it and ask for corrections.
+
+    Validation checks the answer against the file and its graph neighbors. Only
+    the problems go back to the model, at most `_MAX_CORRECTIONS` times. A page
+    still wrong after that is kept, not dropped: one imperfect page must not
+    abort a 400-page run, and a placeholder would be worse than a flawed page.
+    """
+    ranked = sorted(neighbors)[:_MAX_NEIGHBORS_IN_PROMPT]
+    neighbor_lines = "\n".join(f"- {n}" for n in ranked) or "- (none)"
+    content = _read_truncated(repo / rel_path)
+    prompt = _PAGE_PROMPT.format(rel_path=rel_path, neighbors=neighbor_lines, content=content)
     text, used = call_llm(prompt, target)
-    return text.strip() + "\n", used
+    body = text.strip() + "\n"
+    problems = _enforced(validate_page(body, rel_path, content, set(ranked)))
+    corrected = False
+    for _ in range(_MAX_CORRECTIONS if problems else 0):
+        text, used = call_llm(correction_prompt(prompt, body, problems), used)
+        body, corrected = text.strip() + "\n", True
+        problems = _enforced(validate_page(body, rel_path, content, set(ranked)))
+    return PageResult(body, used, corrected, problems)
 
 
 def _generate_overview(
@@ -556,12 +591,16 @@ class PageCounts:
     body_only: int = 0
     renamed: int = 0
     regenerated: int = 0
+    # Pages that needed a correction round, and pages still invalid after it.
+    corrected: int = 0
+    unresolved: int = 0
 
     def render(self) -> str:
         """The one-line summary."""
         return (
             f"{self.fresh} fresh, {self.body_only} body-only (skipped), "
-            f"{self.renamed} renamed, {self.regenerated} regenerated"
+            f"{self.renamed} renamed, {self.regenerated} regenerated "
+            f"({self.corrected} corrected, {self.unresolved} unresolved)"
         )
 
 
@@ -727,43 +766,62 @@ def _apply_cheap_states(out_dir: Path, plan: list[PagePlan]) -> list[str]:
     return moved
 
 
+def _write_page(out_dir: Path, item: PagePlan, result: PageResult) -> str:
+    """Write one generated page with its provenance; return its page path."""
+    page_rel = page_path_for(item.rel_path)
+    page_file = out_dir / page_rel
+    page_file.parent.mkdir(parents=True, exist_ok=True)
+    header = render_frontmatter(
+        {
+            "source": item.rel_path,
+            "sha256": item.content_hash,
+            "signature": item.signature,
+            "generated_at": now_iso(),
+            "model": _model_label(result.target),
+        }
+    )
+    page_file.write_text(header + result.body, encoding="utf-8")
+    return page_rel
+
+
+@dataclass(frozen=True)
+class WriteOutcome:
+    """What `_write_pages` produced: pages, the last target, and validation tallies."""
+
+    written: list[str]
+    target: LlmTarget
+    corrected: int
+    unresolved: int
+
+
 def _write_pages(
     repo: Path,
     out_dir: Path,
     plan: list[PagePlan],
     adjacency: dict[str, set[str]],
     target: LlmTarget,
-) -> tuple[list[str], LlmTarget]:
-    """Generate and write each page that needs the LLM; return the page paths and the last target used.
+) -> WriteOutcome:
+    """Generate and write each page that needs the LLM.
 
     Each page is written with its own provenance the moment its LLM call returns,
     so a run interrupted at page 300 of 430 keeps all 300 with nothing else
-    needing to be flushed in step to prove it.
+    needing to be flushed in step to prove it. A page that is still invalid
+    after its correction round is written anyway, with a warning.
     """
     pending = [item for item in plan if item.needs_llm]
     written: list[str] = []
+    corrected = unresolved = 0
     progress = Progress(len(pending), "LLM Wiki")
     for item in pending:
-        body, target = _generate_page(repo, item.rel_path, adjacency.get(item.rel_path, set()), target)
-        page_rel = page_path_for(item.rel_path)
-        page_file = out_dir / page_rel
-        page_file.parent.mkdir(parents=True, exist_ok=True)
-        page_file.write_text(
-            render_frontmatter(
-                {
-                    "source": item.rel_path,
-                    "sha256": item.content_hash,
-                    "signature": item.signature,
-                    "generated_at": now_iso(),
-                    "model": _model_label(target),
-                }
-            )
-            + body,
-            encoding="utf-8",
-        )
-        written.append(page_rel)
+        result = _generate_page(repo, item.rel_path, adjacency.get(item.rel_path, set()), target)
+        target = result.target
+        written.append(_write_page(out_dir, item, result))
+        corrected += result.corrected
+        if result.unresolved:
+            unresolved += 1
+            print(f"LLM Wiki : warning: {item.rel_path} still has problems:\n{format_problems(result.unresolved)}")
         progress.step(item.rel_path)
-    return written, target
+    return WriteOutcome(written, target, corrected, unresolved)
 
 
 def _write_overview(
@@ -843,8 +901,10 @@ def generate(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     moved = _apply_cheap_states(out_dir, plan)
-    written, target = _write_pages(repo, out_dir, plan, adjacency, target)
-    written = moved + written
+    outcome = _write_pages(repo, out_dir, plan, adjacency, target)
+    target = outcome.target
+    written = moved + outcome.written
+    counts = replace(counts, corrected=outcome.corrected, unresolved=outcome.unresolved)
 
     removed = _prune_stale_pages(repo_path, valid_pages)
     for name in removed:
