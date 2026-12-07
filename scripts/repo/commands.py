@@ -1,5 +1,7 @@
 """
-The three layer commands that call an LLM: wiki, arch, and `all` (graph → wiki → arch).
+The layer commands that call an LLM: wiki, arch, and `all` (graph → wiki → arch → map).
+
+`all` ends with the visual map (repo/map_command.py); `--no-map` skips it.
 
 Each resolves what to do, runs the generator, folds the result into the shared
 tail (repo/layers.py), mirrors into the vault, then reports. Failures surface as
@@ -20,8 +22,9 @@ from repo import scope as repo_scope
 from repo.graphify import graph_baseline_exists
 from repo.hook import offer_hook
 from repo.layers import rebuild_pinned, run_graph
+from repo.map_command import run_map
 from repo.options import RunOptions
-from repo.state import arch_rate, baseline_changed_files, baseline_head, changed_files_since_commit
+from repo.state import arch_rate
 from repo.summary import print_summary, record
 from repo.vault import repo_display_name
 from shared import config
@@ -64,30 +67,13 @@ def _normalize_target_files(repo_path: str, files: list[str]) -> set[str]:
     return normalized
 
 
-def _resolve_changed(
-    repo_path: str, *, target_files: list[str] | None, force_all: bool, baseline: str | None
-) -> set[str] | None:
-    """The seed files for a wiki run, or None for "consider every graph file".
-
-    `baseline` pins the commit to diff against instead of reading it from the
-    state file. `2brain all` needs this: its graph layer has already advanced the
-    recorded baseline to HEAD by the time the wiki runs, so reading state here
-    would report "nothing changed" and regenerate no pages at all. None means
-    "read the state file"; "" means "pinned, and there was no baseline".
-    """
-    if target_files:
-        changed = _normalize_target_files(repo_path, target_files)
-        print(f"LLM Wiki : targeting {len(changed)} explicit file(s) + graph neighbors")
-        return changed
-    if force_all:
+def _resolve_only(repo_path: str, target_files: list[str] | None) -> set[str] | None:
+    """The files a wiki run is limited to, or None for "every documentable file"."""
+    if not target_files:
         return None
-    if baseline is None:
-        changed = baseline_changed_files(repo_path)
-    else:
-        changed = changed_files_since_commit(repo_path, baseline) if baseline else None
-    if changed is None:
-        print("LLM Wiki : no usable baseline — considering all graph files (hash cache still applies)")
-    return changed
+    only = _normalize_target_files(repo_path, target_files)
+    print(f"LLM Wiki : limited to {len(only)} explicit file(s)")
+    return only
 
 
 def _run_module_tier(
@@ -107,7 +93,7 @@ def _run_module_tier(
             adjacency=wiki.adjacency,
             page_texts=repo_llm_wiki.read_pages(repo_path, wiki.candidates),
             force_all=options.force_all,
-            dry_run=options.dry_run,
+            plan_only=options.plan_only,
         )
 
 
@@ -168,24 +154,20 @@ def run_wiki(
     *,
     scope: repo_scope.Scope,
     target_files: list[str] | None = None,
-    baseline: str | None = None,
 ) -> None:
     """Generate/update the living wiki, then refresh index + context so pages are retrievable."""
-    changed = _resolve_changed(
-        repo_path, target_files=target_files, force_all=options.force_all, baseline=baseline
-    )
     with _layer_errors(FileNotFoundError, ValueError):
         wiki = repo_llm_wiki.generate(
             repo_path,
             target,
-            changed_files=changed,
+            only=_resolve_only(repo_path, target_files),
             force_all=options.force_all,
-            dry_run=options.dry_run,
+            plan_only=options.plan_only,
             scope=scope,
         )
     modules = _run_module_tier(repo_path, wiki, options)
 
-    if options.dry_run:
+    if options.plan_only:
         return
 
     used = modules.target if modules else wiki.target
@@ -216,10 +198,10 @@ def run_arch(repo_path: str, target: LlmTarget, options: RunOptions) -> None:
             repo_path,
             target,
             force_all=options.force_all,
-            dry_run=options.dry_run,
+            plan_only=options.plan_only,
             prior_rate=arch_rate(repo_path),
         )
-    if options.dry_run:
+    if options.plan_only:
         return
 
     rebuild_pinned(
@@ -243,32 +225,62 @@ def _announce_layer(heading: str, target: LlmTarget) -> None:
     print(f"Provider : {target.provider}  |  Model: {target.model}")
 
 
+def _run_map_step(repo_path: str) -> str | None:
+    """The map as the last step of `all`; returns its error instead of raising.
+
+    Why: every layer before it is already written, so a map failure must not
+    look like the whole run failed. The caller warns and exits non-zero.
+    """
+    try:
+        run_map(repo_path)
+    except UserError as exc:
+        return str(exc)
+    return None
+
+
+def _map_status(build_map: bool, map_error: str | None) -> str:
+    """The summary row for the map step."""
+    if not build_map:
+        return "skipped (--no-map)"
+    if map_error is not None:
+        return "FAILED (see the warning below)"
+    return f"{config.MAP_DIR}/index.html"
+
+
 def run_all(
     repo_path: str,
     targets: LayerTargets,
     options: RunOptions,
     *,
     scope: repo_scope.Scope,
-) -> None:
-    """Run every layer in order: graph → wiki → arch.
+    build_map: bool,
+) -> int:
+    """Run every layer in order: graph → wiki → arch → map; return the exit code.
 
-    Each layer runs on its own target (REPO_PRESET_GRAPH / _WIKI / _ARCH, or
+    Each LLM layer runs on its own target (REPO_PRESET_GRAPH / _WIKI / _ARCH, or
     --preset for all three). The AI target is resolved once by the caller and
     reused, so a full run never prompts more than once.
     """
-    # Captured before the graph layer moves it to HEAD — see _resolve_changed.
-    prior_head = baseline_head(repo_path)
     incremental = not options.force_all and graph_baseline_exists(repo_path)
 
-    _announce_layer("── 1/3 graph ───────────────────────────────────────────────", targets.graph)
+    _announce_layer("── 1/4 graph ───────────────────────────────────────────────", targets.graph)
     print(f"Graph    : {'incremental (baseline present)' if incremental else 'full extract'}")
     run_graph(repo_path, targets.graph, ai_target=options.ai_target, update=incremental)
 
-    _announce_layer("── 2/3 wiki ────────────────────────────────────────────────", targets.wiki)
-    run_wiki(repo_path, targets.wiki, options, scope=scope, baseline=prior_head)
+    _announce_layer("── 2/4 wiki ────────────────────────────────────────────────", targets.wiki)
+    run_wiki(repo_path, targets.wiki, options, scope=scope)
 
-    _announce_layer("── 3/3 arch ────────────────────────────────────────────────", targets.arch)
+    _announce_layer("── 3/4 arch ────────────────────────────────────────────────", targets.arch)
     run_arch(repo_path, targets.arch, options)
+
+    print("── 4/4 map ─────────────────────────────────────────────────")
+    map_error = _run_map_step(repo_path) if build_map else None
+    record("Map", _map_status(build_map, map_error))
 
     offer_hook(repo_path)
     print_summary(f"2brain · {repo_display_name(repo_path)}")
+    if map_error is None:
+        return 0
+    print(f"WARNING: the map step failed: {map_error}")
+    print("         Every other artifact is kept. Retry just the map with: 2brain map <repo>")
+    return 1

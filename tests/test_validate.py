@@ -10,7 +10,9 @@ import pytest
 from repo import llm_wiki
 from repo.validate import (
     CheckKind,
+    KnownFiles,
     check_empty_sections,
+    check_paths,
     check_relationships,
     check_structure,
     check_symbols,
@@ -23,6 +25,9 @@ from shared.providers import LlmTarget
 
 _CONTENT = "export function parseConfig(raw) {\n  return loadFile(raw)\n}\n"
 _NEIGHBORS = {"src/loader.ts", "src/util/paths.ts"}
+_KNOWN = KnownFiles.from_paths(
+    {"src/a.ts", "src/loader.ts", "src/util/paths.ts", "src/modules/x/tests/x.test.ts", "package.json"}
+)
 
 
 def _page(key_elements: str = "- `parseConfig` reads config", relationships: str = "Calls `src/loader.ts`.") -> str:
@@ -97,6 +102,43 @@ class TestRelationships:
         assert problems[0].suggestion == "src/loader.ts"
 
 
+def _notes(text: str) -> str:
+    """A page whose `## Notes` section holds `text`."""
+    return _page() + f"\n## Notes\n{text}\n"
+
+
+class TestPaths:
+    def test_real_path_passes(self):
+        assert check_paths(_notes("See `src/util/paths.ts`."), _KNOWN) == []
+
+    def test_mangled_directory_prefix_is_flagged_with_the_closest_real_path(self):
+        problems = check_paths(_notes("Tested in `tests/integration/x.test.ts`."), _KNOWN)
+        assert [p.kind for p in problems] == [CheckKind.PATH]
+        assert problems[0].where == "Notes"
+        assert problems[0].suggestion == "src/modules/x/tests/x.test.ts"
+
+    def test_path_in_any_section_is_checked(self):
+        page = _page(key_elements="- `parseConfig` reads `src/gone/config.ts`")
+        assert [p.where for p in check_paths(page, _KNOWN)] == ["Key elements"]
+
+    def test_relationships_is_left_to_the_neighbor_check(self):
+        page = _page(relationships="Calls `src/invented.ts`.")
+        assert check_paths(page, _KNOWN) == []
+
+    def test_a_bare_name_passes_when_any_repo_file_has_it(self):
+        assert check_paths(_notes("Configured in `package.json`."), _KNOWN) == []
+
+    def test_a_bare_name_nobody_has_is_flagged(self):
+        assert [p.kind for p in check_paths(_notes("Reads `missing.ts`."), _KNOWN)] == [CheckKind.PATH]
+
+    def test_a_directory_prefix_on_a_bare_name_is_not_forgiven(self):
+        assert check_paths(_notes("Reads `wrong/loader.ts`."), _KNOWN) != []
+
+    def test_dotted_code_names_urls_and_globs_are_not_paths(self):
+        text = "Uses `os.path`, `self.state`, https://example.com/a.ts and `src/*/foo.ts`."
+        assert check_paths(_notes(text), _KNOWN) == []
+
+
 class TestEmptySections:
     def test_empty_section_is_reported(self):
         page = _page().replace("Parses the configuration file.", "TBD")
@@ -105,10 +147,10 @@ class TestEmptySections:
 
 class TestValidatePage:
     def test_good_page(self):
-        assert validate_page(_page(), "src/a.ts", _CONTENT, _NEIGHBORS) == []
+        assert validate_page(_page(), "src/a.ts", _CONTENT, _NEIGHBORS, _KNOWN) == []
 
     def test_broken_structure_skips_content_checks(self):
-        problems = validate_page("just text", "src/a.ts", _CONTENT, _NEIGHBORS)
+        problems = validate_page("just text", "src/a.ts", _CONTENT, _NEIGHBORS, _KNOWN)
         assert {p.kind for p in problems} == {CheckKind.STRUCTURE}
 
 
@@ -165,7 +207,7 @@ def _page_calls(llm: ScriptedLlm) -> int:
 
 def _run(repo: Path, llm: ScriptedLlm, monkeypatch):
     monkeypatch.setattr(llm_wiki, "call_llm", llm)
-    return llm_wiki.generate(str(repo), _TARGET, changed_files=None)
+    return llm_wiki.generate(str(repo), _TARGET)
 
 
 class TestCorrectionLoop:
@@ -238,21 +280,55 @@ class TestCheckSummary:
 class TestWeakModelWarning:
     def test_small_local_model_is_warned_before_any_page_call(self, one_file_repo, monkeypatch, capsys):
         monkeypatch.setattr(llm_wiki, "call_llm", ScriptedLlm(_fixture_page()))
-        llm_wiki.generate(str(one_file_repo), LlmTarget("ollama", "qwen3:8b"), changed_files=None)
+        llm_wiki.generate(str(one_file_repo), LlmTarget("ollama", "qwen3:8b"))
 
         out = capsys.readouterr().out
         assert "qwen3:8b is a small model" in out and "14B+" in out
 
     def test_big_local_model_is_not_warned(self, one_file_repo, monkeypatch, capsys):
         monkeypatch.setattr(llm_wiki, "call_llm", ScriptedLlm(_fixture_page()))
-        llm_wiki.generate(str(one_file_repo), LlmTarget("ollama", "qwen3:27b"), changed_files=None)
+        llm_wiki.generate(str(one_file_repo), LlmTarget("ollama", "qwen3:27b"))
         assert "small model" not in capsys.readouterr().out
 
     def test_no_warning_when_nothing_needs_the_llm(self, one_file_repo, monkeypatch, capsys):
         monkeypatch.setattr(llm_wiki, "call_llm", ScriptedLlm(_fixture_page()))
         small = LlmTarget("ollama", "qwen3:8b")
-        llm_wiki.generate(str(one_file_repo), small, changed_files=None)
+        llm_wiki.generate(str(one_file_repo), small)
         capsys.readouterr()
 
-        llm_wiki.generate(str(one_file_repo), small, changed_files=None)
+        llm_wiki.generate(str(one_file_repo), small)
         assert "small model" not in capsys.readouterr().out
+
+
+class TestPathCheckInTheCorrectionLoop:
+    def test_dead_path_gets_a_correction_round(self, one_file_repo, monkeypatch):
+        dead = _page() + "\n## Notes\nSee `src/ghost.ts`.\n"
+        dead = dead.replace("Calls `src/loader.ts`.", _STANDALONE)
+        llm = ScriptedLlm(dead, _fixture_page())
+        summary = _run(one_file_repo, llm, monkeypatch)
+
+        assert _page_calls(llm) == 2
+        assert summary.counts.flagged[CheckKind.PATH] == 1
+        assert "`src/ghost.ts` is not a file in this repository" in llm.prompts[1]
+
+
+class TestTruncationMarker:
+    def test_a_long_file_ends_with_a_marker_that_says_what_it_is(self, tmp_path):
+        source = tmp_path / "big.ts"
+        source.write_text("x" * (llm_wiki._MAX_FILE_CHARS + 500))
+        text = llm_wiki._read_truncated(source)
+
+        total = llm_wiki._MAX_FILE_CHARS + 500
+        assert text.endswith(f"[file continues: showing {llm_wiki._MAX_FILE_CHARS} of {total} chars]")
+        assert "truncated" not in text
+
+    def test_a_short_file_has_no_marker(self, tmp_path):
+        source = tmp_path / "small.ts"
+        source.write_text("const a = 1\n")
+        assert llm_wiki._read_truncated(source) == "const a = 1\n"
+
+    def test_the_page_prompt_forbids_mentioning_the_cut(self, one_file_repo, monkeypatch):
+        llm = ScriptedLlm(_fixture_page())
+        _run(one_file_repo, llm, monkeypatch)
+        assert "[file continues:" in llm.prompts[0]
+        assert "Never mention it" in llm.prompts[0]

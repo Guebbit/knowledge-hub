@@ -412,7 +412,8 @@ PRESET_DEEP=openai:gpt-4o
 
 **Subscription-backed CLI providers (no metered API key):**
 
-- `claude-code:<model>` shells out to the `claude` CLI and uses your Claude Code login.
+- `claude-code:<model>` shells out to the `claude` CLI and uses your Claude subscription.
+  Run `claude setup-token` once on the host and set `CLAUDE_CODE_OAUTH_TOKEN` in `.env`.
 - `copilot-cli:<model>` shells out to the `copilot` CLI and uses your GitHub Copilot
   subscription. Set `COPILOT_GITHUB_TOKEN` to a fine-grained PAT with the "Copilot
   Requests" permission. Use `auto` to let Copilot pick the model. Each call spends
@@ -420,8 +421,9 @@ PRESET_DEEP=openai:gpt-4o
   so it is not literally free — but consumes no paid API credit.
 
 Both are CLI-only: they back `2brain -q`, `2brain wiki` and `2brain query` (the `call_llm`
-path) but **not** `2brain graph` or `2brain arch`, which drive external libraries
-(graphify / CodeBoarding) that talk to provider APIs directly and have no CLI backend.
+path) but **not** `2brain arch`, which drives CodeBoarding, which talks to provider APIs
+directly and has no CLI backend. `2brain graph` works with `claude-code` (graphify's
+`claude-cli` backend) but not with `copilot-cli` (graphify has no Copilot backend).
 
 ---
 

@@ -152,33 +152,27 @@ There are two independent notions of "incremental," and they work very different
 `2brain graph <repo> --update` swaps `graphify extract` for `graphify update`. The incrementality of the *graph itself* is entirely `graphify`'s job — it re-extracts only what changed. Everything downstream (execution, memory, index, context, injection) is **rebuilt in full every time**, because those layers are cheap and deterministic. So "incremental graph" means: expensive graph extraction is incremental; the fast layers on top are always recomputed for consistency.
 
 ### 3b. `wiki` — genuine incremental generation
-The wiki is where incrementality matters, because each page is an LLM call and re-documenting an untouched 500-file repo would be absurdly expensive. Three mechanisms combine:
+The wiki is where incrementality matters, because each page is an LLM call and re-documenting an untouched 500-file repo would be absurdly expensive. The page's own hash is the only input:
 
-**Step 1 — What changed (the seed set).** Three ways to seed:
-- explicit files: `2brain wiki . src/auth.ts` → seed = those files
-- default: `git diff` against the state baseline → seed = changed files
-- `--force-all` or no usable baseline → seed = *every* documentable graph file
+**Step 1 — Plan every page.** Every documentable graph file is planned on every run. Planning is hashing only (no LLM, no git, O(files): about 0.23 s for 2,600 files). `2brain wiki . src/auth.ts` merely narrows the plan to the files you name; `--force-all` marks every page stale.
 
-**Step 2 — Graph closure (2-hop neighbor expansion).** This is the key insight. When you change `auth.ts`, the files that *depend on* `auth.ts` may now be documented incorrectly — so their pages need refreshing too. The seed set is expanded along the (undirected) dependency graph up to **2 hops** via breadth-first search:
+**Step 2 — Content-hash cache (the cost floor).** Each page is regenerated only if its source file's SHA-256 differs from the one in the page's own frontmatter, or the page is missing. **Unchanged source ⇒ cache hit ⇒ zero tokens spent.**
 
-```mermaid
-flowchart LR
-    C["changed:<br/>auth.ts"] -->|"hop 1"| N1["login.ts<br/>session.ts"]
-    N1 -->|"hop 2"| N2["routes.ts<br/>middleware.ts"]
-    C -.->|"seed"| C
-```
+Git is deliberately not consulted. The state baseline is shared with `graph`, which advances it, so a wiki run after a graph run would see "nothing changed" and trust pages that were already stale. The hash cannot drift that way.
 
-So a 1-file change can legitimately regenerate a handful of related pages, but not the whole repo.
+A renamed or moved file is recognised by its content hash: the old page is carried to the new path (and re-titled) without an LLM call. A copy is not a rename; the original keeps its page.
 
-**Step 3 — Content-hash cache (the cost floor).** Even after expansion, each candidate page is only regenerated if its source file's SHA-256 hash differs from the one recorded in the page's own frontmatter. **Unchanged source ⇒ cache hit ⇒ zero tokens spent.** `--force-all` bypasses the check.
+A page that is still invalid after its correction round is written **without** its hashes, so the next run sees it as stale and tries again rather than trusting a known-bad page. Failing pages therefore cost tokens on every run until they pass.
 
-The hash used to live in a sidecar `.llm-wiki-cache.json`. A sidecar can disagree with the pages it describes — delete a page and the cache still called it fresh, which is why the check needed a second "...or the page file is missing" test to compensate. Reading the hash out of the page removes the disagreement by construction: no page, no hash, no freshness. Cost is one small read per candidate instead of one JSON parse per run, which only bites on a full rebuild that is about to make an LLM call per file anyway.
+**Neighbour changes refresh too.** Each page also stores `context_sha256`: a hash of the exact neighbour block rendered into its prompt (capped, sorted, line endings normalised). A page is stale when its source hash *or* that context hash differs, so an import added elsewhere refreshes the pages whose neighbour list it changes, and an edge that never reaches the prompt does not. A neighbour's *content* is never in the prompt, so editing it refreshes nothing here. Pages written before this key existed have no `context_sha256` and count as stale once; the old `sha256` key is not read, so those pages are regenerated in full on the first run.
+
+The hash used to live in a sidecar `.llm-wiki-cache.json`. A sidecar can disagree with the pages it describes — delete a page and the cache still called it fresh. Reading the hash out of the page removes the disagreement by construction: no page, no hash, no freshness.
 
 **Step 4 — Pruning & overview.** Pages whose source file disappeared are deleted. `OVERVIEW.md` is regenerated only if something was written, removed, or it's missing.
 
 After generation, the wiki pages are folded into the semantic index and referenced from `REPO_CONTEXT.md` — but, as noted above, the **state baseline is not touched**.
 
-`--dry-run` runs steps 1–2 and the cache check, then prints which pages *would* regenerate without making a single LLM call — the safe way to preview cost.
+`--plan` runs the plan, then prints which pages *would* regenerate without making a single LLM call — the safe way to preview cost. It is a report, not a rehearsal: it does check the provider credential (and may offer the local fallback), but it never contacts the model, so a wrong model name or an unreachable server only shows up on a real run. It also skips the scope and AI-target questions and writes nothing.
 
 > Model selection for the wiki follows its own cascade: `--preset` > `REPO_PRESET_WIKI` > `REPO_PRESET_GRAPH` > default preset. Use a small/fast model for routine refreshes and a big model for `--force-all` rebuilds.
 
@@ -203,7 +197,7 @@ flowchart LR
 
 Unlike the wiki, the arch layer never consults git: it does not diff against the `.2brain-state.json` baseline and does not expand along the dependency graph. Deciding what changed is entirely CodeBoarding's `fingerprint.json` business.
 
-`--dry-run` prints which mode *would* run (`baseline present` / `no baseline yet` / `--force-all`) and makes no LLM calls — the cheapest way to check whether you are about to pay for a full analysis.
+`--plan` prints which mode *would* run (`baseline present` / `no baseline yet` / `--force-all`) and makes no LLM calls — the cheapest way to check whether you are about to pay for a full analysis.
 
 ### 3d. `modules` — cached bodies, always-fresh wiring
 The module tier splits every note into two halves with different lifetimes:
@@ -237,7 +231,7 @@ Everything else generated under `.2brain/` is absent **by construction**: a new 
 - **`GRAPH_REPORT.md`.** The same problem in a worse form. It concatenates every community label, identifier and truncated docstring in the repository, so it overlaps the vocabulary of any question about the repo — maximum recall, near-zero precision. Each chunk is an index of names rather than an explanation, so it ranks high and answers nothing. Asked "how do I run the test suite" it returned a cluster label and three docstrings cut mid-sentence, while `EXECUTION.md` — which contains the literal line `make test` — missed the top ten. Its real job is first-contact orientation, which `REPO_CONTEXT.md` handles by telling a reader to open the file. That is a read-the-file job and is unaffected.
 
 **Building the index (`build_index`):**
-1. **Collect chunks** from the allowlist above, splitting the frontmatter off every llm-wiki page first. That header would otherwise put the literal tokens `source`, `sha256`, `signature`, `generated_at` and `model` into *every* page — words common enough to be worth querying, present everywhere, therefore discriminating nothing — plus one unique 64-character digest per page, which is pure vocabulary growth.
+1. **Collect chunks** from the allowlist above, splitting the frontmatter off every llm-wiki page first. That header would otherwise put the literal tokens `source`, `source_sha256`, `context_sha256`, `generated_at` and `model` into *every* page — words common enough to be worth querying, present everywhere, therefore discriminating nothing — plus one unique 64-character digest per page, which is pure vocabulary growth.
 2. **Chunk** long text into paragraph-like blocks capped at 1200 chars.
 3. **Tokenize**: lowercase `[a-z0-9]{2,}` tokens, with a light plural fold (`configs` → also `config`) to improve recall. Not a real stemmer.
 4. **Weight**: `idf(t) = log((1+N)/(1+df(t))) + 1`; term weight = `(tf/max_tf) · idf`. Each chunk vector is stored sparse with its precomputed L2 norm.
@@ -296,10 +290,10 @@ Putting it together — this is the "what combines with what" map:
 | `hook` | — | — | — | — | — | — | — | — | — | — |
 
 Reading the table:
-- **`all`** runs `graph → wiki → arch` in that order, and each of the three calls `build_layers` (`scripts/repo/layers.py`) on the way out — so memory/index/context/injection are rebuilt **three times** in one run (`●×3`). They are deterministic and cheap, so this costs seconds, not tokens; the benefit is that a run which dies in the arch layer still leaves a consistent index covering everything the graph and wiki layers produced.
+- **`all`** runs `graph → wiki → arch → map` in that order (`--no-map` skips the last; a map failure keeps every other artifact and only sets exit code 1), and each of the three LLM layers calls `build_layers` (`scripts/repo/layers.py`) on the way out — so memory/index/context/injection are rebuilt **three times** in one run (`●×3`). They are deterministic and cheap, so this costs seconds, not tokens; the benefit is that a run which dies in the arch layer still leaves a consistent index covering everything the graph and wiki layers produced.
 - **`graph`** is the only command that runs the full stack from extraction up.
 - **`reindex`** rebuilds everything *above* the graph from existing artifacts — use it after editing memory or switching AI target without paying for re-extraction.
-- **`remember`** adds a fact, then rebuilds index→context→injection so the fact is immediately retrievable, and moves the state baseline.
+- **`remember`** adds a fact, then rebuilds index→context→injection so the fact is immediately retrievable, and keeps the state baseline pinned (it never runs graphify, so it must not move it).
 - **`wiki`** runs the per-file layer *and* the module tier built on top of it — the two always move together, so module links can never drift from the page set — then refreshes index+context so both are queryable. It pointedly leaves the state baseline alone (§2).
 - **`arch`** behaves exactly like `wiki` (its own optional doc layer, then index+context refresh, no state write), but produces component/topic pages + Mermaid diagrams in `.2brain/arch/` instead of per-file pages. It does not run the wiki layer, and the wiki does not run it — the two are independent tiers over the same graph.
 - **`query`** and **`check`** are read-only.
@@ -332,7 +326,7 @@ Two commands are carved out of it. `query` and `check` are pure stdlib — a dot
 | Memory | `.2brain/repo-memory.json` | `2brain remember` only | milliseconds, no LLM |
 | Index | `.2brain/repo-index.json` | rebuilt in full every time; its **revision** changes when artifacts, memory, or runtime metadata change | seconds, no LLM (TF-IDF is local) |
 | Context / Injection | `REPO_CONTEXT.md` + managed blocks in `CLAUDE.md` etc. | rebuilt every time; blocks are only rewritten if the bytes differ | milliseconds, no LLM |
-| LLM Wiki | each page's own `sha256:` frontmatter field (SHA-256 of the source file) | source-file content hash — no page, no hash, so a deleted page is stale by construction | zero LLM calls — every page is a cache hit |
+| LLM Wiki | each page's own `source_sha256:` and `context_sha256:` frontmatter fields (SHA-256 of the source file, and of the rendered neighbour block) | either hash differs — no page, no hash, so a deleted page is stale by construction | zero LLM calls — every page is a cache hit |
 | Modules | `.2brain/modules/.modules-cache.json` (SHA-256 per module over its member pages) | a member page changed, or the module's file set moved | zero LLM calls; the deterministic wrapper is still re-rendered (free) |
 | Arch | `.codeboarding/analysis.json` + `fingerprint.json` | CodeBoarding's fingerprint | one incremental CodeBoarding run (still an LLM pass, but scoped) |
 
@@ -341,12 +335,12 @@ The dividing line: **everything except the graph, wiki, and arch layers is recom
 ### 7.2 Event by event
 
 **You create a new file.**
-The graph layer picks it up (`graphify update` sees a new entry in its manifest). The wiki then documents it, because `git status --porcelain --untracked-files=normal` counts untracked files as changed — a new file does **not** need to be committed first. The arch layer notices it only if CodeBoarding's fingerprint decides the component structure moved.
+The graph layer picks it up (`graphify update` sees a new entry in its manifest). The wiki then documents it, because a file with no page is always planned — a new file does **not** need to be committed first. The arch layer notices it only if CodeBoarding's fingerprint decides the component structure moved.
 
 > Ordering matters: wiki candidates come from `graph.json`, so a file that is not yet in the graph gets no page. A bare `2brain <repo>` is safe (graph runs first, in the same run). Running `2brain wiki <repo>` on its own against a stale graph will silently skip the new file — refresh the graph first.
 
 **You edit an existing file.**
-Its content hash changes → its wiki page regenerates, plus its 2-hop dependency-graph neighbors (§3b). Committed and uncommitted edits both count: the changed set is the union of `git diff <baseline>..HEAD` and the working-tree/untracked status, minus 2brain's own generated paths.
+Its content hash changes → its wiki page regenerates (§3b). Committed and uncommitted edits both count, because the hash is read from disk; git is not consulted.
 
 **You delete or rename a file.**
 Once the graph refreshes, the file leaves `candidates`; `_prune_stale_pages` deletes its wiki page, and with it the only record that the page ever existed. A rename is seen as a delete + create, so the old page is pruned and a new one generated. Same caveat as above: run the graph layer (or a bare `2brain <repo>`), not `2brain wiki` alone, or the stale page survives.
@@ -357,7 +351,7 @@ If the deleted file was the last member of a module, that module disappears too:
 `2brain <repo>` is close to free on the LLM budget: `graphify update` finds no dirty files, every wiki page is a cache hit ("nothing to regenerate — all pages fresh"), and only the deterministic layers rewrite themselves. The arch layer is the exception — it still performs an incremental CodeBoarding run, which is real work. Use `2brain graph <repo> --update` or `2brain wiki <repo>` if you specifically want to avoid that.
 
 **You narrow or widen the scope** (`.2brainignore`, `--include`/`--exclude`).
-Narrowing prunes: files that fall out of scope lose their wiki page, their cache entry is dropped, and any module that becomes empty disappears from the tier and from the vault mirror. Widening costs one LLM call per newly-included file, plus a regeneration of every module whose membership changed. Scope never touches graphify, so the dependency graph — and therefore neighbour expansion and module edges — stays complete either way.
+Narrowing prunes: files that fall out of scope lose their wiki page, their cache entry is dropped, and any module that becomes empty disappears from the tier and from the vault mirror. Widening costs one LLM call per newly-included file, plus a regeneration of every module whose membership changed. Scope never touches graphify, so the dependency graph — and therefore the neighbour lists and module edges — stays complete either way.
 
 **You switch preset or model.**
 This invalidates **nothing**. The wiki cache hashes source bytes, not the model, and CodeBoarding's fingerprint is structural. A better model will only be applied to files that happen to change. To actually re-document a repo with a new model, you must ask for it: `2brain wiki <repo> --force-all`, `2brain arch <repo> --force-all`, or `2brain <repo> --force-all` for everything. The model change *is* visible in the index revision (it feeds `runtime_digest`), but that is metadata, not regeneration.
@@ -366,10 +360,10 @@ This invalidates **nothing**. The wiki cache hashes source bytes, not the model,
 Only the injection step reacts: managed blocks are rewritten in the new target's bridge files. If every block already matches byte-for-byte, 2brain prints `Inject : skipped (all managed blocks already current)` — that is an idempotent re-run, not a misconfiguration.
 
 **You hand-edit a generated page.**
-Don't — but know what happens if you do. A hand-edited wiki page is **not** restored on the next run: `_page_is_fresh` only checks the source hash and that the page file exists, so your edit survives until the source file changes or you pass `--force-all`. Arch pages are the opposite: they are re-mirrored from `.codeboarding/` on every arch run, so edits are overwritten. Either way the index picks the edited bytes up (they change `artifact_digest`, hence the revision). Put durable human knowledge in `2brain remember` or the vault's `Notes/` folder instead.
+Don't — but know what happens if you do. A hand-edited wiki page is **not** restored on the next run: `classify_page` only compares the stored hashes with the current ones, so your edit survives until the source file changes or you pass `--force-all`. Arch pages are the opposite: they are re-mirrored from `.codeboarding/` on every arch run, so edits are overwritten. Either way the index picks the edited bytes up (they change `artifact_digest`, hence the revision). Put durable human knowledge in `2brain remember` or the vault's `Notes/` folder instead.
 
 **You delete a generated page by hand.**
-The wiki regenerates a missing page only if that file is in the current target set. If nothing changed, the target set is empty and the page stays missing — use `2brain wiki <repo> <the-file>` to target it explicitly, or `--force-all`.
+The next `2brain wiki <repo>` regenerates it: a file with no page is always planned.
 
 ### 7.3 Re-running after a failed run
 
@@ -383,10 +377,10 @@ A `2brain <repo>` that dies partway leaves everything the completed layers wrote
 
 Two things are worth spelling out:
 
-- **The wiki resumes page-by-page — this is 2brain's pause mechanism.** Each page records its own source hash as it is written, so it is complete the moment it lands and nothing else has to be flushed in step to prove it. So killing a wiki run at page 300 of 430 — a deliberate Ctrl+C to pause it, or a crash — re-uses those 300 for free on the next `2brain wiki <repo>`; only the unwritten remainder costs tokens.
+- **The wiki resumes page-by-page — this is 2brain's pause mechanism.** Each page records its own hashes as it is written, so it is complete the moment it lands and nothing else has to be flushed in step to prove it. So killing a wiki run at page 300 of 430 — a deliberate Ctrl+C to pause it, or a crash — re-uses those 300 for free on the next `2brain wiki <repo>`; only the unwritten remainder costs tokens.
 - **The arch layer does not resume at all** (§3c). CodeBoarding writes `analysis.json` only on success, so a crashed *or paused* arch run leaves no baseline and the next attempt is another full analysis. This is the one place where interrupting a run costs you the whole layer — let an arch run finish, or accept redoing it.
 
-Because the state baseline is written by the graph layer and never by wiki or arch, a run that dies in the arch layer still records the graph baseline at the new HEAD. The retry therefore sees "nothing changed" for the wiki — which is correct, since the wiki already completed.
+Because the state baseline is written by the graph layer and never by wiki or arch, a run that dies in the arch layer still records the graph baseline at the new HEAD. The retry still plans every page by hash, so a wiki that already completed costs nothing.
 
 ### 7.4 Forcing a rebuild
 
@@ -395,8 +389,8 @@ Because the state baseline is written by the graph layer and never by wiki or ar
 | Rebuild every layer from scratch | `2brain <repo> --force-all` |
 | Re-document every file with a new model | `2brain wiki <repo> --force-all` |
 | Full architecture re-analysis | `2brain arch <repo> --force-all` |
-| Re-document specific files (+ their neighbors) | `2brain wiki <repo> src/a.ts src/b.ts` |
-| Preview cost without spending tokens | `2brain wiki <repo> --dry-run` / `2brain arch <repo> --dry-run` |
+| Re-document specific files | `2brain wiki <repo> src/a.ts src/b.ts` |
+| Preview cost without spending tokens | `2brain wiki <repo> --plan` / `2brain arch <repo> --plan` |
 | Rebuild index/context/injection from existing artifacts | `2brain reindex <repo>` |
 | Hard reset of one layer | delete `.2brain/llm-wiki/` (or `.2brain/modules/` for the module tier) / `.codeboarding/` / `.2brain/graphify-out/` and re-run |
 
@@ -509,7 +503,7 @@ Recorded so they are not re-proposed. Each was considered with a concrete case f
 
 **The injection mechanism stays.** `CLAUDE.md` → `@`-import → `REPO_CONTEXT.md` works and is proven. Only its payload was ever underspecified, and that was fixed by making `REPO_CONTEXT.md` a router (§1, layer 5) rather than by changing how it is loaded.
 
-**graphify stays infrastructure.** `graph.json` is load-bearing for llm-wiki's neighbour expansion (§3). The gating work was about the *report*, never the graph.
+**graphify stays infrastructure.** `graph.json` is load-bearing for llm-wiki's file set and neighbour lists (§3). The gating work was about the *report*, never the graph.
 
 **The module tier stays.** It earns its place in the Obsidian vault (§8). It was removed from the semantic corpus (§4), not from the product — two different questions that are easy to conflate.
 

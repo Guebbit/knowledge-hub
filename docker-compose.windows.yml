@@ -12,16 +12,9 @@
 # Differences vs the Linux docker-compose.yml:
 #   - No NVIDIA GPU device request and no nvidia-smi healthcheck (this box has no GPU).
 #   - Ollama models live in a Docker named volume, not /home/${LINUX_USERNAME}/.ollama.
-#   - No ~/.claude or ~/.models host mounts (claude-code preset / Whisper unused here).
+#   - No ~/.models host mount (Whisper unused here). claude-code presets work the
+#     same as on Linux: CLAUDE_CODE_OAUTH_TOKEN arrives through env_file.
 # Everything is still driven by the PRESET_* / REPO_PRESET_* vars in .env.
-
-# One image for every scripts-* service below, so `map-fetch` and `map-run` reuse
-# the image `scripts` builds instead of building their own copy.
-x-scripts-image: &scripts-image
-  build:
-    context: .
-    dockerfile: Dockerfile.scripts
-  image: knowledge-hub-scripts:latest
 
 services:
   ollama:
@@ -50,7 +43,10 @@ services:
       start_period: 20s
 
   scripts:
-    <<: *scripts-image
+    build:
+      context: .
+      dockerfile: Dockerfile.scripts
+    image: knowledge-hub-scripts:latest
     # No persistent container — invoked via `docker compose run --rm scripts ...`
     # (the 2brain.ps1 wrapper does this and mounts the target repo at /target-repo).
     volumes:
@@ -61,6 +57,8 @@ services:
       - ./graphify/providers.json:/root/.graphify/providers.json:ro
     # Load the entire .env so ANY preset you add (PRESET_*) is visible in the
     # container automatically — you only ever edit .env, never this file.
+    # A shell override of PRESET_*/REPO_* does not go through env_file; the
+    # 2brain.ps1 wrapper forwards those with `-e NAME` instead (see docs/2brain.md).
     env_file:
       - .env
     environment:
@@ -68,27 +66,10 @@ services:
       VAULT_PATH: /vault
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434/v1}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-local}
+      # 1 = never prompt; every question takes its documented default.
+      REPO_NONINTERACTIVE: ${REPO_NONINTERACTIVE:-}
     depends_on:
       - ollama
-
-  # `2brain map` runs third-party code (Floorplan), in two steps. Both services are
-  # deliberately bare: no vault, no .env, no credentials, no Ollama. The 2brain.ps1
-  # wrapper adds the mounts each step needs with -v.
-
-  # Step 1, the only step with network: fetch and verify the pinned checkout.
-  # Wrapper mounts the per-user cache at /floorplan, read-write.
-  map-fetch:
-    <<: *scripts-image
-    volumes:
-      - ./scripts:/scripts:ro
-
-  # Step 2: scan and build. No network at all (network_mode: none). Wrapper mounts
-  # the repo read-only (only .2brain/map writable) and the cache read-only.
-  map-run:
-    <<: *scripts-image
-    network_mode: none
-    volumes:
-      - ./scripts:/scripts:ro
 
 volumes:
   ollama-models:

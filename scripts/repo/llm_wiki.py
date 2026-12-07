@@ -4,13 +4,16 @@ Living wiki generator for 2brain (Karpathy / DeepWiki-style llm-wiki concept).
 Turns the graphify dependency graph into readable per-file wiki pages plus a
 top-level overview, written to <repo>/<OUT_DIR>/llm-wiki/.
 
-Incrementality is the core design:
-- only changed files (git diff vs the .2brain-state.json baseline) are candidates
-- the changed set is expanded to graph neighbors up to 2 hops
-- a page whose source hash is unchanged is skipped
-- a page whose source changed but whose signature (repo/signature.py) did not is
-  kept: a body-only edit costs no LLM call
+Incrementality is the core design, and the hash is its only input:
+- every documentable file is planned on every run (hashing only, no LLM)
+- a page whose source hash AND graph-context hash are unchanged is skipped
+- a page with no file, or a stale hash of either kind, is regenerated
 - a page whose source moved is carried to its new path, not regenerated
+
+No git baseline is consulted: `graph` advances it, so a later wiki run
+would see "nothing changed" and trust pages that are stale.
+The context hash covers the neighbour list rendered into the prompt, so a
+changed relationship refreshes the page and an unrendered edge does not.
 
 Pages mirror the source tree with `.md` appended (src/auth/login.ts →
 llm-wiki/src/auth/login.ts.md), so the page path for a file is derivable
@@ -27,16 +30,13 @@ tier on top of them. See docs/2brain-internals.md §8.
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
-from repo import git
 from repo.graph_data import edge_endpoints, node_id, node_path, raw_edges, raw_nodes, read_graph_data
 from repo.scope import Scope
-from repo.signature import Declaration, signature_of
-from repo.validate import CheckKind, Problem, correction_prompt, format_problems, validate_page
+from repo.validate import CheckKind, KnownFiles, Problem, correction_prompt, format_problems, validate_page
 from repo.vault import repo_display_name
 from shared import config
 from shared.config import GENERATED_DIR_PREFIXES
@@ -51,14 +51,14 @@ _FRONTMATTER_FENCE = "---"
 # Only these keys are written, and only these are trusted when read back. A page
 # is regenerated from its source, never hand-edited, so an unknown key means a
 # stale page from an older version rather than something to preserve.
-_FRONTMATTER_KEYS = ("source", "sha256", "signature", "generated_at", "model")
+_FRONTMATTER_KEYS = ("source", "source_sha256", "context_sha256", "generated_at", "model")
 # graph.json is graphify's own output, so it lives in the nested graphify dir.
 _GRAPH_JSON_SUBPATH = Path(config.GRAPH_JSON)
 
-_NEIGHBOR_HOPS = 2
 # Correction rounds after a page fails validation. One: a second round rarely
 # fixes what the first did not, and each is a full LLM call.
 _MAX_CORRECTIONS = 1
+# Longest source text one page prompt carries; the rest is cut, with a marker.
 _MAX_FILE_CHARS = 12000
 _MAX_NEIGHBORS_IN_PROMPT = 15
 _MAX_OVERVIEW_FILES = 60
@@ -93,6 +93,7 @@ File content:
 Rules:
 - Output ONLY the Markdown page, no preamble, no code fences around the whole page.
 - Be factual: describe only what is visible in the content. Never invent behavior.
+- If the content ends with a "[file continues: ...]" line, it only marks where the prompt stops. Never mention it, and never guess what lies beyond it.
 - Keep it short — this page is read to AVOID reading the file itself."""
 
 _OVERVIEW_PROMPT = """You are writing the top-level overview page of a living wiki for a codebase.
@@ -187,6 +188,25 @@ def _hash_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _ranked_neighbors(neighbors: set[str]) -> list[str]:
+    """The neighbours that go into a page's prompt: sorted, capped."""
+    return sorted(neighbors)[:_MAX_NEIGHBORS_IN_PROMPT]
+
+
+def render_graph_context(ranked: list[str]) -> str:
+    """The neighbour block exactly as the prompt shows it."""
+    return "\n".join(f"- {n}" for n in ranked) or "- (none)"
+
+
+def _context_hash(ranked: list[str]) -> str:
+    """Hash of the rendered graph-context block, so only what the model sees can make a page stale.
+
+    Line endings and trailing spaces are normalised so they never churn the hash.
+    """
+    block = "\n".join(line.rstrip() for line in render_graph_context(ranked).replace("\r\n", "\n").split("\n"))
+    return _hash_bytes(block.encode("utf-8"))
+
+
 def _read_nodes(nodes: list[object]) -> tuple[set[str], dict[str, str]]:
     """(file paths, node id → file path) from the graph's node list.
 
@@ -205,97 +225,6 @@ def _read_nodes(nodes: list[object]) -> tuple[set[str], dict[str, str]]:
         if ident:
             path_by_id[ident] = path
     return files, path_by_id
-
-
-# graphify writes `source_location` as "L42" (sometimes a range like "L42-L60").
-_LOCATION_LINE = re.compile(r"\d+")
-
-
-def _declaration_of(node: object) -> tuple[str, Declaration] | None:
-    """(file path, declaration) for a definition node, or None for anything else.
-
-    The file-level node (label = the filename, kind `file`) is the file itself,
-    not something declared in it, so it is skipped. Nodes without a readable
-    line are skipped too: a declaration that cannot be located cannot be hashed.
-    """
-    if not isinstance(node, dict):
-        return None
-    path, label = node_path(node), node.get("label")
-    location = node.get("source_location")
-    if not path or not isinstance(label, str) or not isinstance(location, str):
-        return None
-    path = path.lstrip("./")
-    metadata = node.get("metadata")
-    is_file_node = isinstance(metadata, dict) and metadata.get("kind") == "file"
-    line = _LOCATION_LINE.search(location)
-    if is_file_node or label == Path(path).name or not line:
-        return None
-    return path, Declaration(label=label, line=int(line.group(0)))
-
-
-@dataclass(frozen=True)
-class GraphDeclarations:
-    """What graph.json says is declared in each file, and the commit it was built at."""
-
-    built_at_commit: str
-    by_file: dict[str, list[Declaration]]
-
-
-def load_declarations(repo_path: str) -> GraphDeclarations:
-    """Per-file declarations from graph.json; empty when the graph is missing or unreadable.
-
-    Shares `_read_graph_data` and `_node_path` with `load_graph`, so both read
-    the same file the same way.
-    """
-    data = read_graph_data(Path(repo_path) / _GRAPH_JSON_SUBPATH)
-    if data is None:
-        return GraphDeclarations("", {})
-    by_file: dict[str, list[Declaration]] = {}
-    for node in raw_nodes(data):
-        found = _declaration_of(node)
-        if found:
-            by_file.setdefault(found[0], []).append(found[1])
-    commit = data.get("built_at_commit")
-    return GraphDeclarations(commit if isinstance(commit, str) else "", by_file)
-
-
-def _dirty_files(repo_path: str) -> set[str] | None:
-    """Repo-relative paths with uncommitted changes, or None when git cannot say.
-
-    `status --porcelain -z`: stable machine format, NUL-separated and never
-    quoted, so odd filenames survive. A rename or copy entry is followed by an
-    extra entry holding the old path.
-    https://git-scm.com/docs/git-status#_porcelain_format_version_1
-    """
-    result = git.capture(repo_path, ["status", "--porcelain", "-z"])
-    if result.returncode != 0:
-        return None
-    dirty: set[str] = set()
-    entries = iter(result.stdout.split("\0"))
-    for entry in entries:
-        if len(entry) < 4:
-            continue
-        dirty.add(entry[3:])
-        if entry[0] in "RC":
-            dirty.add(next(entries, ""))
-    return dirty
-
-
-def trusted_declarations(repo_path: str) -> dict[str, list[Declaration]]:
-    """Declarations that still describe the file on disk; {} when the graph may be stale.
-
-    Graphify reads the working tree and stamps the HEAD commit it ran at. Its
-    line numbers are only right while HEAD has not moved and the file is clean.
-    Otherwise they point at the wrong lines and a signature built from them is
-    garbage, so nothing is trusted and callers fall back to the content hash.
-    """
-    graph = load_declarations(repo_path)
-    if not graph.built_at_commit or graph.built_at_commit != git.resolve_head(repo_path):
-        return {}
-    dirty = _dirty_files(repo_path)
-    if dirty is None:
-        return {}
-    return {path: found for path, found in graph.by_file.items() if path not in dirty}
 
 
 def _build_adjacency(edges: list[object], path_by_id: dict[str, str]) -> dict[str, set[str]]:
@@ -327,21 +256,6 @@ def load_graph(repo_path: str) -> tuple[set[str], dict[str, set[str]]]:
         return set(), {}
     files, path_by_id = _read_nodes(raw_nodes(data))
     return files, _build_adjacency(raw_edges(data), path_by_id)
-
-
-def expand_neighbors(seeds: set[str], adjacency: dict[str, set[str]], hops: int = _NEIGHBOR_HOPS) -> set[str]:
-    """Expand a file set to its graph neighbors up to `hops` hops (BFS)."""
-    expanded = set(seeds)
-    frontier = set(seeds)
-    for _ in range(max(0, hops)):
-        next_frontier: set[str] = set()
-        for node in frontier:
-            next_frontier.update(adjacency.get(node, set()) - expanded)
-        if not next_frontier:
-            break
-        expanded.update(next_frontier)
-        frontier = next_frontier
-    return expanded
 
 
 def is_documentable(repo: Path, rel_path: str, scope: Scope | None = None) -> bool:
@@ -388,10 +302,16 @@ def is_prose(rel_path: str) -> bool:
     return rel_path.lower().endswith(_PROSE_SUFFIXES)
 
 
+def _truncation_marker(shown: int, total: int) -> str:
+    """The line that ends a cut file; says what it is so a model does not read it as file content."""
+    return f"\n[file continues: showing {shown} of {total} chars]"
+
+
 def _read_truncated(path: Path) -> str:
+    """The file's text, cut to `_MAX_FILE_CHARS` and ending in a self-explanatory marker when cut."""
     text = path.read_text(encoding="utf-8", errors="replace")
     if len(text) > _MAX_FILE_CHARS:
-        text = text[:_MAX_FILE_CHARS] + "\n... [truncated]"
+        text = text[:_MAX_FILE_CHARS] + _truncation_marker(_MAX_FILE_CHARS, len(text))
     return text
 
 
@@ -413,27 +333,30 @@ class PageResult:
     unresolved: list[Problem]
 
 
-def _generate_page(repo: Path, rel_path: str, neighbors: set[str], target: LlmTarget) -> PageResult:
+def _generate_page(
+    repo: Path, rel_path: str, neighbors: set[str], known: KnownFiles, target: LlmTarget
+) -> PageResult:
     """Ask the LLM for one wiki page, then validate it and ask for corrections.
 
-    Validation checks the answer against the file and its graph neighbors. Only
+    Validation checks the answer against the file, its graph neighbors and
+    the repo's file list. Only
     the problems go back to the model, at most `_MAX_CORRECTIONS` times. A page
     still wrong after that is kept, not dropped: one imperfect page must not
     abort a 400-page run, and a placeholder would be worse than a flawed page.
     """
-    ranked = sorted(neighbors)[:_MAX_NEIGHBORS_IN_PROMPT]
-    neighbor_lines = "\n".join(f"- {n}" for n in ranked) or "- (none)"
+    ranked = _ranked_neighbors(neighbors)
+    neighbor_lines = render_graph_context(ranked)
     content = _read_truncated(repo / rel_path)
     prompt = _PAGE_PROMPT.format(rel_path=rel_path, neighbors=neighbor_lines, content=content)
     text, used = call_llm(prompt, target)
     body = text.strip() + "\n"
-    problems = validate_page(body, rel_path, content, set(ranked))
+    problems = validate_page(body, rel_path, content, set(ranked), known)
     flagged = frozenset(p.kind for p in problems)
     corrected = False
     for _ in range(_MAX_CORRECTIONS if problems else 0):
         text, used = call_llm(correction_prompt(prompt, body, problems), used)
         body, corrected = text.strip() + "\n", True
-        problems = validate_page(body, rel_path, content, set(ranked))
+        problems = validate_page(body, rel_path, content, set(ranked), known)
     return PageResult(body, used, corrected, flagged, problems)
 
 
@@ -476,37 +399,36 @@ class PageState(Enum):
     """How an existing page relates to the source it documents."""
 
     FRESH = "fresh"
-    BODY_ONLY = "body-only"
     RENAMED = "renamed"
-    STALE = "stale"
+    STALE_SOURCE = "stale_source"
+    STALE_CONTEXT = "stale_context"
     MISSING = "missing"
 
 
-def classify_page(stored: dict[str, str], content_hash: str, signature: str) -> PageState:
-    """Compare a page's own frontmatter with the source's current fingerprints.
+def classify_page(stored: dict[str, str], source_hash: str, context_hash: str) -> PageState:
+    """Compare a page's own frontmatter with the source's and graph context's current hashes.
 
     State lives in the page, not in a sidecar cache: no page, no hash, no
-    freshness. A page without a `signature` key predates this scheme and is
-    STALE. Generated output is disposable, so there is no migration.
+    freshness. A changed file makes the page STALE_SOURCE; an unchanged file
+    whose rendered neighbour block changed (or was never stamped) makes it
+    STALE_CONTEXT.
     """
     if not stored:
         return PageState.MISSING
-    if "signature" not in stored:
-        return PageState.STALE
-    if stored.get("sha256") == content_hash:
-        return PageState.FRESH
-    if stored["signature"] == signature:
-        return PageState.BODY_ONLY
-    return PageState.STALE
+    if stored.get("source_sha256") != source_hash:
+        return PageState.STALE_SOURCE
+    if stored.get("context_sha256") != context_hash:
+        return PageState.STALE_CONTEXT
+    return PageState.FRESH
 
 
 @dataclass(frozen=True)
 class PagePlan:
-    """What to do about one target file's page, and the fingerprints to stamp on it."""
+    """What to do about one target file's page, and the hash to stamp on it."""
 
     rel_path: str
     content_hash: str
-    signature: str
+    context_hash: str
     state: PageState
     # Source path the page is carried over from; set only when state is RENAMED.
     renamed_from: str | None = None
@@ -514,7 +436,7 @@ class PagePlan:
     @property
     def needs_llm(self) -> bool:
         """True when only a fresh LLM call can bring this page up to date."""
-        return self.state in (PageState.STALE, PageState.MISSING)
+        return self.state in (PageState.STALE_SOURCE, PageState.STALE_CONTEXT, PageState.MISSING)
 
 
 @dataclass(frozen=True)
@@ -522,9 +444,11 @@ class PageCounts:
     """How many pages ended in each state; printed as the end-of-run summary."""
 
     fresh: int = 0
-    body_only: int = 0
     renamed: int = 0
     regenerated: int = 0
+    # Of the regenerated pages: stale by source hash, stale by graph-context hash.
+    stale_source: int = 0
+    stale_context: int = 0
     # Pages that needed a correction round, and pages still invalid after it.
     corrected: int = 0
     unresolved: int = 0
@@ -534,9 +458,9 @@ class PageCounts:
     def render(self) -> str:
         """The one-line summary."""
         return (
-            f"{self.fresh} fresh, {self.body_only} body-only (skipped), "
-            f"{self.renamed} renamed, {self.regenerated} regenerated "
-            f"({self.corrected} corrected, {self.unresolved} unresolved)"
+            f"{self.fresh} fresh, {self.renamed} renamed, {self.regenerated} regenerated "
+            f"({self.stale_source} source, {self.stale_context} context; "
+            f"{self.corrected} corrected, {self.unresolved} unresolved)"
         )
 
     def render_checks(self) -> list[str]:
@@ -553,17 +477,18 @@ def count_states(plan: list[PagePlan]) -> PageCounts:
     states = [p.state for p in plan]
     return PageCounts(
         fresh=states.count(PageState.FRESH),
-        body_only=states.count(PageState.BODY_ONLY),
         renamed=states.count(PageState.RENAMED),
         regenerated=sum(p.needs_llm for p in plan),
+        stale_source=states.count(PageState.STALE_SOURCE),
+        stale_context=states.count(PageState.STALE_CONTEXT),
     )
 
 
 @dataclass(frozen=True)
 class WikiSummary:
-    """What a wiki run did. Dry runs fill `planned`; real runs fill `written`/`removed`."""
+    """What a wiki run did. Plan-only runs fill `planned`; real runs fill `written`/`removed`."""
 
-    dry_run: bool
+    plan_only: bool
     page_count: int
     # Handed to the module tier so it can group the documented set and lift the
     # file-level dependency graph to module level.
@@ -604,41 +529,32 @@ def documentable_files(repo_path: str, scope: Scope | None) -> list[str]:
     return _documentable_candidates(Path(repo_path), graph_files, scope)
 
 
-def _select_targets(
-    candidates: list[str],
-    page_candidates: list[str],
-    adjacency: dict[str, set[str]],
-    changed_files: set[str] | None,
-    force_all: bool,
-) -> set[str]:
-    """Files whose pages are worth checking: everything, or the changed set plus graph neighbors."""
-    if force_all or changed_files is None:
-        return set(page_candidates)
-    seeds = changed_files & set(candidates)
-    return expand_neighbors(seeds, adjacency) & set(page_candidates)
-
-
-def _pages_by_hash(out_dir: Path) -> dict[str, str]:
-    """Source hash → source path, for every page already on disk."""
-    found: dict[str, str] = {}
+def _pages_by_hash(out_dir: Path) -> dict[str, tuple[str, str]]:
+    """Source hash → (source path, context hash), for every page already on disk."""
+    found: dict[str, tuple[str, str]] = {}
     for page in out_dir.rglob("*.md"):
         fields = page_frontmatter(page)
-        if fields.get("sha256") and fields.get("source"):
-            found[fields["sha256"]] = fields["source"]
+        if fields.get("source_sha256") and fields.get("source"):
+            found[fields["source_sha256"]] = (fields["source"], fields.get("context_sha256", ""))
     return found
 
 
 def _rename_origin(
-    content_hash: str, by_hash: dict[str, str], live: set[str], claimed: set[str]
+    content_hash: str,
+    context_hash: str,
+    by_hash: dict[str, tuple[str, str]],
+    live: set[str],
+    claimed: set[str],
 ) -> str | None:
     """The old source path whose page this file's content now owns, if any.
 
     A hash match counts as a move only when the old path is gone from the
     documented set. Otherwise it is a copy, and the original keeps its page.
-    Each old page can be carried once.
+    Each old page can be carried once, and only when its graph context is
+    unchanged too, otherwise the carried page would describe old neighbours.
     """
-    origin = by_hash.get(content_hash)
-    if origin is None or origin in live or origin in claimed:
+    origin, stored_context = by_hash.get(content_hash, (None, ""))
+    if origin is None or origin in live or origin in claimed or stored_context != context_hash:
         return None
     return origin
 
@@ -647,25 +563,23 @@ def _plan_one(
     repo: Path,
     out_dir: Path,
     rel_path: str,
-    declarations: dict[str, list[Declaration]],
+    neighbors: set[str],
     force_all: bool,
 ) -> PagePlan:
     """The page state for one file, before any rename lookup."""
-    raw = (repo / rel_path).read_bytes()
-    text = raw.decode("utf-8", errors="replace")
-    signature = signature_of(text, declarations.get(rel_path, []))
-    content_hash = _hash_bytes(raw)
+    content_hash = _hash_bytes((repo / rel_path).read_bytes())
+    context_hash = _context_hash(_ranked_neighbors(neighbors))
     if force_all:
-        return PagePlan(rel_path, content_hash, signature, PageState.STALE)
+        return PagePlan(rel_path, content_hash, context_hash, PageState.STALE_SOURCE)
     stored = page_frontmatter(out_dir / page_path_for(rel_path))
-    return PagePlan(rel_path, content_hash, signature, classify_page(stored, content_hash, signature))
+    return PagePlan(rel_path, content_hash, context_hash, classify_page(stored, content_hash, context_hash))
 
 
 def _plan_pages(
     repo: Path,
-    targets: set[str],
+    targets: list[str],
     live: set[str],
-    declarations: dict[str, list[Declaration]],
+    adjacency: dict[str, set[str]],
     force_all: bool,
 ) -> list[PagePlan]:
     """A PagePlan for each target, with moved files recognised as renames.
@@ -677,12 +591,16 @@ def _plan_pages(
     by_hash = {} if force_all else _pages_by_hash(out_dir)
     claimed: set[str] = set()
     plan: list[PagePlan] = []
-    for rel_path in sorted(targets):
-        item = _plan_one(repo, out_dir, rel_path, declarations, force_all)
-        origin = _rename_origin(item.content_hash, by_hash, live, claimed) if item.state is PageState.MISSING else None
+    for rel_path in targets:
+        item = _plan_one(repo, out_dir, rel_path, adjacency.get(rel_path, set()), force_all)
+        origin = (
+            _rename_origin(item.content_hash, item.context_hash, by_hash, live, claimed)
+            if item.state is PageState.MISSING
+            else None
+        )
         if origin is not None:
             claimed.add(origin)
-            item = PagePlan(item.rel_path, item.content_hash, item.signature, PageState.RENAMED, origin)
+            item = PagePlan(item.rel_path, item.content_hash, item.context_hash, PageState.RENAMED, origin)
         plan.append(item)
     return plan
 
@@ -703,7 +621,7 @@ def _carry_page(out_dir: Path, item: PagePlan) -> str:
     new = out_dir / new_rel
     new.parent.mkdir(parents=True, exist_ok=True)
     old.replace(new)
-    updates = {"source": item.rel_path, "sha256": item.content_hash, "signature": item.signature}
+    updates = {"source": item.rel_path, "source_sha256": item.content_hash, "context_sha256": item.context_hash}
     _stamp(new, updates, retitle=(item.renamed_from or "", item.rel_path))
     return new_rel
 
@@ -711,14 +629,11 @@ def _carry_page(out_dir: Path, item: PagePlan) -> str:
 def _apply_cheap_states(out_dir: Path, plan: list[PagePlan]) -> list[str]:
     """Settle every page that needs no LLM; return the page paths that were moved.
 
-    BODY_ONLY keeps its page and only bumps the stored hash, so the next run
-    reads it as FRESH. RENAMED carries the page to the new path.
+    Only RENAMED needs settling: its page is carried to the new path.
     """
     moved: list[str] = []
     for item in plan:
-        if item.state is PageState.BODY_ONLY:
-            _stamp(out_dir / page_path_for(item.rel_path), {"sha256": item.content_hash})
-        elif item.state is PageState.RENAMED:
+        if item.state is PageState.RENAMED:
             moved.append(_carry_page(out_dir, item))
     return moved
 
@@ -728,11 +643,13 @@ def _write_page(out_dir: Path, item: PagePlan, result: PageResult) -> str:
     page_rel = page_path_for(item.rel_path)
     page_file = out_dir / page_rel
     page_file.parent.mkdir(parents=True, exist_ok=True)
+    # A page that still failed its checks is stamped WITHOUT hashes, so the next
+    # run sees it as stale and tries again instead of trusting a known-bad page.
     header = render_frontmatter(
         {
             "source": item.rel_path,
-            "sha256": item.content_hash,
-            "signature": item.signature,
+            "source_sha256": "" if result.unresolved else item.content_hash,
+            "context_sha256": "" if result.unresolved else item.context_hash,
             "generated_at": now_iso(),
             "model": _model_label(result.target),
         }
@@ -757,6 +674,7 @@ def _write_pages(
     out_dir: Path,
     plan: list[PagePlan],
     adjacency: dict[str, set[str]],
+    known: KnownFiles,
     target: LlmTarget,
 ) -> WriteOutcome:
     """Generate and write each page that needs the LLM.
@@ -764,7 +682,8 @@ def _write_pages(
     Each page is written with its own provenance the moment its LLM call returns,
     so a run interrupted at page 300 of 430 keeps all 300 with nothing else
     needing to be flushed in step to prove it. A page that is still invalid
-    after its correction round is written anyway, with a warning.
+    after its correction round is written anyway, with a warning, and without
+    hashes so the next run retries it.
     """
     pending = [item for item in plan if item.needs_llm]
     written: list[str] = []
@@ -772,7 +691,7 @@ def _write_pages(
     flagged = dict.fromkeys(CheckKind, 0)
     progress = Progress(len(pending), "LLM Wiki")
     for item in pending:
-        result = _generate_page(repo, item.rel_path, adjacency.get(item.rel_path, set()), target)
+        result = _generate_page(repo, item.rel_path, adjacency.get(item.rel_path, set()), known, target)
         target = result.target
         written.append(_write_page(out_dir, item, result))
         corrected += result.corrected
@@ -797,7 +716,7 @@ def _write_overview(
 ) -> LlmTarget:
     """Write OVERVIEW.md and return the target that answered.
 
-    No `source`/`sha256`: the overview summarises the whole documented set
+    No `source`/`source_sha256`: the overview summarises the whole documented set
     rather than one file, so there is nothing to hash it against.
     """
     body, target = _generate_overview(candidates, adjacency, target)
@@ -809,11 +728,13 @@ def _write_overview(
     return target
 
 
-def _report_dry_run(plan: list[PagePlan]) -> None:
-    """Print which pages a real run would regenerate."""
+def _report_plan(plan: list[PagePlan]) -> None:
+    """Print which pages a real run would regenerate, and why."""
     pending = [item for item in plan if item.needs_llm]
     for item in pending:
-        print(f"LLM Wiki : would regenerate {page_path_for(item.rel_path)}  ({item.rel_path})")
+        print(
+            f"LLM Wiki : would regenerate {page_path_for(item.rel_path)}  ({item.rel_path})  [{item.state.value}]"
+        )
     if not pending:
         print("LLM Wiki : nothing to regenerate (all pages fresh)")
 
@@ -822,15 +743,16 @@ def generate(
     repo_path: str,
     target: LlmTarget,
     *,
-    changed_files: set[str] | None,
+    only: set[str] | None = None,
     force_all: bool = False,
-    dry_run: bool = False,
+    plan_only: bool = False,
     scope: Scope | None = None,
 ) -> WikiSummary:
     """Generate/update the wiki incrementally and return a summary.
 
-    changed_files=None means "no usable baseline" → consider every graph file
-    (the hash cache still prevents regenerating unchanged pages).
+    Every documentable file is planned and the page hash decides what runs.
+    `only` narrows planning to those files (2brain wiki <files>); pruning and
+    the overview still see the whole set.
     """
     repo = Path(repo_path)
     graph_files, adjacency = load_graph(repo_path)
@@ -845,18 +767,18 @@ def generate(
     # module tier still counts them and index.py still indexes them) but never
     # become a page, so they are subtracted here rather than above.
     page_candidates = [f for f in candidates if not is_prose(f)]
-    targets = _select_targets(candidates, page_candidates, adjacency, changed_files, force_all)
-    plan = _plan_pages(repo, targets, set(page_candidates), trusted_declarations(repo_path), force_all)
+    targets = [f for f in page_candidates if only is None or f in only]
+    plan = _plan_pages(repo, targets, set(page_candidates), adjacency, force_all)
     counts = count_states(plan)
 
     # Built from page_candidates, so a file that used to get a page and no longer
     # does (prose, or newly emptied) has its stale page pruned below.
     valid_pages = {page_path_for(f) for f in page_candidates}
 
-    if dry_run:
-        _report_dry_run(plan)
+    if plan_only:
+        _report_plan(plan)
         return WikiSummary(
-            dry_run=True,
+            plan_only=True,
             page_count=len(valid_pages),
             candidates=candidates,
             adjacency=adjacency,
@@ -871,7 +793,7 @@ def generate(
     moved = _apply_cheap_states(out_dir, plan)
     if any(item.needs_llm for item in plan):
         _warn_if_weak_model(target)
-    outcome = _write_pages(repo, out_dir, plan, adjacency, target)
+    outcome = _write_pages(repo, out_dir, plan, adjacency, KnownFiles.from_paths(graph_files), target)
     target = outcome.target
     written = moved + outcome.written
     counts = replace(
@@ -892,7 +814,7 @@ def generate(
         print(f"LLM Wiki : {line}")
 
     return WikiSummary(
-        dry_run=False,
+        plan_only=False,
         page_count=len(list(out_dir.rglob("*.md"))) - (1 if overview_path.exists() else 0),
         candidates=candidates,
         adjacency=adjacency,

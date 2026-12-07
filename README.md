@@ -72,7 +72,7 @@ Type `2brain -q "what I just figured out"` and an AI writes a clean, always-iden
 → **Full usage, every flag, examples: [docs/2brain-quick.md](docs/2brain-quick.md)**
 
 ### `2brain` — repository intelligence
-Run `2brain ~/Work/my-repo` and it runs the full repo intelligence stack in order: **graph → wiki → arch**. The graph layer creates the canonical repo artifacts under `.2brain/` (graph report, execution knowledge, durable memory, semantic index, and `REPO_CONTEXT.md`), then writes one editor bridge file for your selected AI target (`CLAUDE.md`, Copilot instructions, or Cursor rules). The wiki layer adds the per-file living wiki, and the arch layer adds component docs + Mermaid diagrams. Your AI assistant starts each session already knowing the repo instead of re-reading it. Re-running is incremental, so only what changed is regenerated; `--force-all` rebuilds everything.
+Run `2brain ~/Work/my-repo` and it runs the full repo intelligence stack in order: **graph → wiki → arch → map**. The graph layer creates the canonical repo artifacts under `.2brain/` (graph report, execution knowledge, durable memory, semantic index, and `REPO_CONTEXT.md`), then writes one editor bridge file for your selected AI target (`CLAUDE.md`, Copilot instructions, or Cursor rules). The wiki layer adds the per-file living wiki, and the arch layer adds component docs + Mermaid diagrams. Your AI assistant starts each session already knowing the repo instead of re-reading it. Re-running is incremental, so only what changed is regenerated; `--force-all` rebuilds everything.
 
 Yes: a bare `2brain <repo>` is the full pipeline. If you want only one layer, use `2brain graph <repo>`, `2brain wiki <repo>`, or `2brain arch <repo>`.
 
@@ -85,13 +85,15 @@ If you want to hook Claude Code directly, run it once per repo:
 
 That creates `CLAUDE.md` at the repo root. Claude Code automatically follows the generated context, and the file includes `@.2brain/REPO_CONTEXT.md`, so the repo context is loaded at session start. You can still rerun `2brain ~/Work/my-repo` later to refresh everything incrementally.
 
-Each layer is also callable on its own (`2brain graph`, `2brain wiki`, `2brain arch`), alongside semantic `query`, structural `structure` lookups, durable `remember`, and staleness checks. `2brain map <repo>` is an opt-in visual map built by a pinned third-party tool that runs offline in its own container (see [docs/graph-map.md](docs/graph-map.md)).
+Each layer is also callable on its own (`2brain graph`, `2brain wiki`, `2brain arch`), alongside semantic `query`, structural `structure` lookups, durable `remember`, and staleness checks. The last step, `map`, is a visual map built by a pinned, audited third-party tool; it runs automatically at the end of `all` (skip it with `--no-map`, or run it alone with `2brain map <repo>`). See [docs/graph-map.md](docs/graph-map.md).
 
 **Two tiers, two audiences.** The per-file wiki is written for machines — one page per source file, read through the semantic index so your AI never has to open the file — and stays in the repo. On top of it, 2brain builds a **module tier**: one note per meaningful directory (~30 for a 430-file repo), linked to each other along the real dependency graph. That tier and the architecture pages are what get mirrored into Obsidian, so a project shows up as a couple of dozen readable, connected notes instead of hundreds of orphans. Generated notes are tagged `2brain`, so a graph filter of `-tag:2brain` shows only your own writing.
 
 On the first run per repository, 2brain asks which paths to document — include (blank = everything) and exclude (blank = nothing), as gitignore-style patterns like `**/*.test.ts`. The answer is saved to `.2brainignore` in that repo and is editable by hand; `--include` / `--exclude` / `--rescope` set it from the command line.
 
-→ **New here? Start with [docs/2brain-why.md](docs/2brain-why.md)** — why to run it and what it costs. Full pipeline, subcommands, examples: **[docs/2brain.md](docs/2brain.md)**
+→ **New here? Start with [docs/2brain-why.md](docs/2brain-why.md)** — why to run it and what it costs. **Just ran it? See the [quick look](docs/after-use.md)** (screenshots of what you get) **or the [10-minute tour](docs/tour.md)** (every file in `.2brain/`). Full pipeline, subcommands, examples: **[docs/2brain.md](docs/2brain.md)**
+
+![The visual map built by the last step of `2brain` (shown on this repo)](docs/images/map-overview.png)
 
 ---
 

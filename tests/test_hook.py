@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from repo import hook as repo_hook
@@ -172,7 +173,7 @@ class TestOfferHook:
         _init_repo(tmp_path)
         repo_hook.install_hook(str(tmp_path))
         capsys.readouterr()
-        monkeypatch.setattr(repo_hook.sys.stdin, "isatty", lambda: False)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
 
         repo_hook.offer_hook(str(tmp_path))
 
@@ -183,7 +184,7 @@ class TestOfferHook:
         hooks_dir = tmp_path / ".git" / "hooks"
         hooks_dir.mkdir(parents=True, exist_ok=True)
         (hooks_dir / "post-commit").write_text("#!/bin/sh\necho lefthook\n")
-        monkeypatch.setattr(repo_hook.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
 
         repo_hook.offer_hook(str(tmp_path))
 
@@ -193,7 +194,7 @@ class TestOfferHook:
 
     def test_non_interactive_points_at_2brain_hook(self, tmp_path, monkeypatch, capsys):
         _init_repo(tmp_path)
-        monkeypatch.setattr(repo_hook.sys.stdin, "isatty", lambda: False)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
 
         repo_hook.offer_hook(str(tmp_path))
 
@@ -209,7 +210,7 @@ class TestOfferHook:
 
     def test_yes_installs(self, tmp_path, monkeypatch):
         _init_repo(tmp_path)
-        monkeypatch.setattr(repo_hook.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
         monkeypatch.setattr("builtins.input", lambda _prompt: "y")
 
         repo_hook.offer_hook(str(tmp_path))
@@ -218,7 +219,7 @@ class TestOfferHook:
 
     def test_empty_answer_does_not_install(self, tmp_path, monkeypatch, capsys):
         _init_repo(tmp_path)
-        monkeypatch.setattr(repo_hook.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
         monkeypatch.setattr("builtins.input", lambda _prompt: "")
 
         repo_hook.offer_hook(str(tmp_path))

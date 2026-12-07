@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from repo import llm_wiki
-from repo.signature import Declaration
 from shared import config
 
 
@@ -85,25 +84,6 @@ class TestLoadGraph:
         })
         _, adjacency = llm_wiki.load_graph(repo)
         assert adjacency["b.ts"] == {"a.ts"}
-
-
-class TestExpandNeighbors:
-    ADJACENCY = {"a": {"b"}, "b": {"a", "c"}, "c": {"b", "d"}, "d": {"c"}}
-
-    def test_zero_hops_returns_the_seeds(self):
-        assert llm_wiki.expand_neighbors({"a"}, self.ADJACENCY, hops=0) == {"a"}
-
-    def test_one_hop(self):
-        assert llm_wiki.expand_neighbors({"a"}, self.ADJACENCY, hops=1) == {"a", "b"}
-
-    def test_two_hops_is_the_default_reach(self):
-        assert llm_wiki.expand_neighbors({"a"}, self.ADJACENCY) == {"a", "b", "c"}
-
-    def test_stops_early_when_the_component_is_exhausted(self):
-        assert llm_wiki.expand_neighbors({"a"}, {"a": set()}, hops=5) == {"a"}
-
-    def test_unknown_seed_survives(self):
-        assert llm_wiki.expand_neighbors({"ghost"}, self.ADJACENCY) == {"ghost"}
 
 
 class TestPagePathMapping:
@@ -210,7 +190,8 @@ class TestFrontmatter:
     def test_round_trip(self):
         fields = {
             "source": "scripts/repo/index.py",
-            "sha256": "a" * 64,
+            "source_sha256": "a" * 64,
+            "context_sha256": "b" * 64,
             "generated_at": "2026-09-14T10:00:00Z",
             "model": "ollama:qwen3:8b",
         }
@@ -224,7 +205,7 @@ class TestFrontmatter:
         assert llm_wiki.split_frontmatter(text)[0]["model"] == "ollama:qwen3:8b"
 
     def test_empty_fields_are_omitted(self):
-        """OVERVIEW.md documents no single file, so it carries no source/sha256."""
+        """OVERVIEW.md documents no single file, so it carries no source/source_sha256."""
         text = llm_wiki.render_frontmatter({"generated_at": "2026-09-14T10:00:00Z", "model": "m"})
         fields, _ = llm_wiki.split_frontmatter(text)
         assert "source" not in fields
@@ -256,73 +237,22 @@ class TestClassifyPage:
     that could disagree with it (deleting a page while the cache still called
     it fresh)."""
 
-    _STORED = {"sha256": "d" * 64, "signature": "s" * 64}
+    _STORED = {"source_sha256": "d" * 64, "context_sha256": "c" * 64}
 
     def test_no_page_is_missing(self):
-        assert llm_wiki.classify_page({}, "d" * 64, "s" * 64) is llm_wiki.PageState.MISSING
+        assert llm_wiki.classify_page({}, "d" * 64, "c" * 64) is llm_wiki.PageState.MISSING
 
-    def test_matching_hash_is_fresh(self):
-        assert llm_wiki.classify_page(self._STORED, "d" * 64, "s" * 64) is llm_wiki.PageState.FRESH
+    def test_matching_hashes_are_fresh(self):
+        assert llm_wiki.classify_page(self._STORED, "d" * 64, "c" * 64) is llm_wiki.PageState.FRESH
 
-    def test_changed_source_with_same_signature_is_body_only(self):
-        assert llm_wiki.classify_page(self._STORED, "e" * 64, "s" * 64) is llm_wiki.PageState.BODY_ONLY
+    def test_any_changed_source_is_stale(self):
+        state = llm_wiki.classify_page(self._STORED, "e" * 64, "c" * 64)
+        assert state is llm_wiki.PageState.STALE_SOURCE
 
-    def test_changed_source_and_signature_is_stale(self):
-        assert llm_wiki.classify_page(self._STORED, "e" * 64, "t" * 64) is llm_wiki.PageState.STALE
+    def test_changed_context_alone_is_stale(self):
+        state = llm_wiki.classify_page(self._STORED, "d" * 64, "e" * 64)
+        assert state is llm_wiki.PageState.STALE_CONTEXT
 
-    def test_page_without_a_signature_is_stale(self):
-        """No migration: an older page regenerates once, even when its hash matches."""
-        assert llm_wiki.classify_page({"sha256": "d" * 64}, "d" * 64, "s" * 64) is llm_wiki.PageState.STALE
-
-
-class TestDeclarations:
-    def test_reads_labels_and_lines_and_skips_the_file_node(self, repo):
-        _write_graph(repo, {
-            "built_at_commit": "abc",
-            "nodes": [
-                {"id": "f", "label": "a.ts", "source_file": "a.ts", "source_location": "L1", "metadata": {"kind": "file"}},
-                {"id": "g", "label": "go()", "source_file": "a.ts", "source_location": "L4"},
-            ],
-        })
-        graph = llm_wiki.load_declarations(repo)
-        assert graph.built_at_commit == "abc"
-        assert graph.by_file == {"a.ts": [Declaration("go()", 4)]}
-
-    def test_nodes_without_a_location_are_skipped(self, repo):
-        _write_graph(repo, {"nodes": [{"id": "g", "label": "go()", "source_file": "a.ts"}]})
-        assert llm_wiki.load_declarations(repo).by_file == {}
-
-    def test_missing_graph_is_empty(self, repo):
-        assert llm_wiki.load_declarations(repo) == llm_wiki.GraphDeclarations("", {})
-
-
-class TestTrustedDeclarations:
-    """The graph's line numbers are only believed while HEAD and the file match it."""
-
-    @staticmethod
-    def _git_repo(repo: str, monkeypatch, commit: str, dirty: set[str] | None):
-        _write_graph(repo, {
-            "built_at_commit": "abc",
-            "nodes": [
-                {"id": "g", "label": "go()", "source_file": "a.ts", "source_location": "L1"},
-                {"id": "h", "label": "hi()", "source_file": "b.ts", "source_location": "L1"},
-            ],
-        })
-        monkeypatch.setattr(llm_wiki.git, "resolve_head", lambda _: commit)
-        monkeypatch.setattr(llm_wiki, "_dirty_files", lambda _: dirty)
-
-    def test_current_graph_and_clean_files_are_trusted(self, repo, monkeypatch):
-        self._git_repo(repo, monkeypatch, "abc", set())
-        assert set(llm_wiki.trusted_declarations(repo)) == {"a.ts", "b.ts"}
-
-    def test_dirty_file_is_not_trusted(self, repo, monkeypatch):
-        self._git_repo(repo, monkeypatch, "abc", {"a.ts"})
-        assert set(llm_wiki.trusted_declarations(repo)) == {"b.ts"}
-
-    def test_moved_head_trusts_nothing(self, repo, monkeypatch):
-        self._git_repo(repo, monkeypatch, "def", set())
-        assert llm_wiki.trusted_declarations(repo) == {}
-
-    def test_git_unable_to_answer_trusts_nothing(self, repo, monkeypatch):
-        self._git_repo(repo, monkeypatch, "abc", None)
-        assert llm_wiki.trusted_declarations(repo) == {}
+    def test_page_without_a_context_hash_is_stale_once(self):
+        state = llm_wiki.classify_page({"source_sha256": "d" * 64}, "d" * 64, "c" * 64)
+        assert state is llm_wiki.PageState.STALE_CONTEXT

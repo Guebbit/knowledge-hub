@@ -109,12 +109,11 @@ GRAPH_JSON = f"{GRAPHIFY_OUT}/graph.json"
 LLM_WIKI_DIR = f"{OUT_DIR}/llm-wiki"
 MODULES_DIR = f"{OUT_DIR}/modules"
 ARCH_DIR = f"{OUT_DIR}/arch"
-# Opt-in visual map (`2brain map`): Floorplan's output.
+# Visual map (`2brain map`, also the last step of `all`): Floorplan's output.
 MAP_DIR = f"{OUT_DIR}/map"
-# Where the pinned Floorplan checkout lives. Outside the repo and outside MAP_DIR
-# on purpose: Floorplan's scripts may write MAP_DIR, so the code they run from
-# must not be under it. The wrapper mounts a per-user host cache here, read-write
-# for the fetch step and read-only for the run step.
+# Per-user cache for pinned third-party downloads (Floorplan checkout, Mermaid).
+# Outside the repo: they are fetched at run time, never vendored. The wrapper
+# mounts the host cache here (host mode passes the host path instead).
 FLOORPLAN_CACHE_DIR = os.getenv("FLOORPLAN_CACHE_DIR", "/floorplan")
 
 # Single source of truth for "what 2brain generates". Everything that must ignore

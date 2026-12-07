@@ -325,10 +325,10 @@ def _build_chunk_records(
         # Two things fall out of splitting the header off an llm-wiki page.
         #
         # It stays out of the corpus: every page would otherwise contribute the
-        # literal tokens "source", "sha256", "signature", "generated_at" and "model" — words
+        # literal tokens "source", "source_sha256", "context_sha256", "generated_at" and "model" — words
         # common enough to be worth querying, present in *every* page, so their
         # IDF collapses and a real question about the model layer ranks against
-        # noise — plus two unique 64-character digest tokens apiece, which are
+        # noise — plus one unique 64-character digest token apiece, which is
         # pure vocabulary growth.
         #
         # And the page can say what it documents. `source` is the file a caller

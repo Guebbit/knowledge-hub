@@ -526,9 +526,9 @@ def _render_index(
 
 @dataclass(frozen=True)
 class ModuleSummary:
-    """What a module-tier run did. Dry runs fill `planned`; real runs fill `written`/`removed`."""
+    """What a module-tier run did. Plan-only runs fill `planned`; real runs fill `written`/`removed`."""
 
-    dry_run: bool
+    plan_only: bool
     module_count: int
     target: LlmTarget
     page_count: int = 0
@@ -576,7 +576,7 @@ def _stale_modules(
     ]
 
 
-def _report_dry_run(tier: _Tier, stale: list[str]) -> None:
+def _report_plan(tier: _Tier, stale: list[str]) -> None:
     """Print which module notes a real run would regenerate."""
     for module in stale:
         print(f"Modules  : would regenerate {page_name_for(module, tier.repo_name)}  ({module_title(module)})")
@@ -672,7 +672,7 @@ def generate(
     adjacency: dict[str, set[str]],
     page_texts: dict[str, str],
     force_all: bool = False,
-    dry_run: bool = False,
+    plan_only: bool = False,
 ) -> ModuleSummary:
     """Generate/update the module tier and return a summary.
 
@@ -695,9 +695,9 @@ def generate(
     cache = _load_cache(repo_path)
     stale = _stale_modules(grouped, cache, page_texts, force_all)
 
-    if dry_run:
-        _report_dry_run(tier, stale)
-        return ModuleSummary(dry_run=True, module_count=len(grouped), target=target, planned=stale)
+    if plan_only:
+        _report_plan(tier, stale)
+        return ModuleSummary(plan_only=True, module_count=len(grouped), target=target, planned=stale)
 
     out_dir = modules_dir(repo_path)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -716,7 +716,7 @@ def generate(
     _save_cache(repo_path, cache)
 
     return ModuleSummary(
-        dry_run=False,
+        plan_only=False,
         module_count=len(grouped),
         target=target,
         page_count=len(valid),

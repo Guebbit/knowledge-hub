@@ -23,11 +23,11 @@ expansion and the module tier still see the real topology.
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from shared import config
+from shared.cli import can_prompt
 
 try:
     import pathspec
@@ -186,6 +186,7 @@ def _prompt_patterns(label: str, examples: str) -> tuple[str, ...]:
     pty with nothing attached to it (podman-compose allocates one by default),
     which turns a bare input() into a silent hang. Failing open to the permissive
     answer keeps an unattended run moving instead of blocking forever.
+    REPO_NONINTERACTIVE=1 skips the prompt entirely (see shared/cli.py).
     """
     print(f"  {label}")
     print(f"    examples: {examples}", flush=True)
@@ -233,7 +234,7 @@ def resolve(
     if existing and not rescope:
         return load(repo_path)
 
-    if not interactive or not sys.stdin.isatty():
+    if not interactive or not can_prompt():
         # Non-interactive first run: document everything and leave no file behind,
         # so a later interactive run still gets the prompt.
         return load(repo_path) if existing else Scope()

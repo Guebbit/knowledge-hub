@@ -9,6 +9,7 @@ All checks are pure and run on data the wiki already holds:
 - the page text
 - the source file's content
 - the graph neighbors listed in the prompt
+- the repo's file list
 
 Only kinds in `CheckKind` exist. Callers decide which kinds are enforced, so a
 check can ship in the report before it is trusted to burn an LLM call.
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import PurePosixPath
@@ -39,6 +41,9 @@ _SYMBOL_SPAN = re.compile(r"^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\(.*\))
 _IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 # Anything path-shaped: a directory-ish prefix and a dotted extension.
 _PATH_LIKE = re.compile(r"[\w@./-]+\.[A-Za-z0-9]+")
+# URLs and globs name things that are not repo files, so they are cut out
+# before path-shaped words are collected (`src/*/x.ts` would otherwise leave `x.ts`).
+_NOT_A_REPO_PATH = re.compile(r"\S*://\S*|\S*[*{<]\S*")
 
 
 class CheckKind(Enum):
@@ -47,6 +52,7 @@ class CheckKind(Enum):
     STRUCTURE = "structure"
     SYMBOL = "symbol"
     RELATIONSHIP = "relationship"
+    PATH = "path"
     EMPTY_SECTION = "empty-section"
 
 
@@ -58,6 +64,28 @@ class Problem:
     where: str
     message: str
     suggestion: str | None = None
+
+
+@dataclass(frozen=True)
+class KnownFiles:
+    """The repo's file list as the wiki knows it, indexed once for every page check.
+
+    Built from the dependency graph's files, so it is only as complete as the
+    graph. A real file the graph never saw (a gitignored generated file, a
+    config the extractors skip) reads as unknown: the check can wrongly flag it,
+    and the correction round then costs one extra call.
+    """
+
+    paths: frozenset[str]
+    basenames: frozenset[str]
+    extensions: frozenset[str]
+
+    @classmethod
+    def from_paths(cls, paths: Iterable[str]) -> KnownFiles:
+        """Index `paths` (repo-relative, posix) by full path, basename and extension."""
+        listed = frozenset(paths)
+        names = {PurePosixPath(p).name for p in listed}
+        return cls(listed, frozenset(names), frozenset(PurePosixPath(p).suffix for p in listed))
 
 
 def _sections(text: str) -> dict[str, str]:
@@ -132,7 +160,12 @@ def _mentioned_paths(section: str) -> list[str]:
 
 
 def _is_known_path(path: str, allowed: set[str]) -> bool:
-    """True when `path` equals an allowed path or is its basename."""
+    """True when `path` equals an allowed path or is its basename.
+
+    The basename allowance is only ever against the neighbours handed in (a
+    handful of files), never the whole repo: a bare `loader.ts` naming a listed
+    neighbour is unambiguous, while a mangled directory prefix is not.
+    """
     return path in allowed or any(PurePosixPath(a).name == path for a in allowed)
 
 
@@ -152,6 +185,56 @@ def check_relationships(text: str, rel_path: str, neighbors: set[str]) -> list[P
     ]
 
 
+def _suggest_path(path: str, known: KnownFiles) -> str | None:
+    """The real file a dead path most likely meant.
+
+    A real file with the same name wins whatever its directory (that is what a
+    mangled prefix looks like); otherwise fall back to the usual near-match.
+    """
+    name = PurePosixPath(path).name
+    same_name = sorted(p for p in known.paths if PurePosixPath(p).name == name)
+    if same_name:
+        return difflib.get_close_matches(path, same_name, n=1, cutoff=0.0)[0]
+    return _closest(path, set(known.paths))
+
+
+def _existing_path(path: str, known: KnownFiles) -> bool:
+    """True when `path` is a repo file, or has no directory part and some repo file has that name.
+
+    A path with a directory part must match exactly: mangled prefixes are the
+    dead paths this check exists for. A bare name is ambiguous across directories
+    and is only flagged when no file anywhere carries it.
+    """
+    clean = path.removeprefix("./")
+    if "/" in clean:
+        return clean in known.paths
+    return clean in known.basenames
+
+
+def _repo_looking_paths(section: str, known: KnownFiles) -> list[str]:
+    """Path-shaped words that could be repo files: known extension, no URL or glob."""
+    cleaned = _NOT_A_REPO_PATH.sub(" ", section)
+    return [p for p in _mentioned_paths(cleaned) if PurePosixPath(p).suffix in known.extensions]
+
+
+def check_paths(text: str, known: KnownFiles) -> list[Problem]:
+    """Every repo-looking path in any section but `## Relationships` must be a real repo file.
+
+    Relationships is skipped because `check_relationships` already holds it to
+    the stricter neighbour list; reporting both would double-count one slip.
+    """
+    problems: list[Problem] = []
+    for title, body in _sections(text).items():
+        if title == "Relationships":
+            continue
+        problems.extend(
+            Problem(CheckKind.PATH, title, f"`{path}` is not a file in this repository.", _suggest_path(path, known))
+            for path in _repo_looking_paths(body, known)
+            if not _existing_path(path, known)
+        )
+    return problems
+
+
 def check_empty_sections(text: str) -> list[Problem]:
     """Required sections that exist but say next to nothing."""
     present = _sections(text)
@@ -162,7 +245,7 @@ def check_empty_sections(text: str) -> list[Problem]:
     ]
 
 
-def validate_page(text: str, rel_path: str, content: str, neighbors: set[str]) -> list[Problem]:
+def validate_page(text: str, rel_path: str, content: str, neighbors: set[str], known: KnownFiles) -> list[Problem]:
     """All problems with a generated page; empty when it is good.
 
     A structurally broken page skips the content checks: with no recognisable
@@ -174,6 +257,7 @@ def validate_page(text: str, rel_path: str, content: str, neighbors: set[str]) -
     return [
         *check_symbols(text, content),
         *check_relationships(text, rel_path, neighbors),
+        *check_paths(text, known),
         *check_empty_sections(text),
     ]
 

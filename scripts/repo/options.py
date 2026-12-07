@@ -7,12 +7,12 @@ to use.
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass
 
 from repo.injection import AI_TARGETS
 from repo.vault import vault_available
 from shared import config
+from shared.cli import can_prompt
 from shared.utils import UserError
 
 # (menu key, target name, label) for the interactive AI-target prompt, in display order.
@@ -34,7 +34,7 @@ class RunOptions:
 
     ai_target: str
     force_all: bool
-    dry_run: bool
+    plan_only: bool
     mirror_vault: bool
     # True when the caller asked for mirroring by name, which makes a missing source fatal.
     mirror_explicit: bool
@@ -74,7 +74,11 @@ def _prompt_ai_target() -> str:
     prompt = f"Select AI target (1-{max_option} or name): "
 
     while True:
-        choice = input(prompt).strip().lower()
+        try:
+            choice = input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAI target: no input available, defaulting to neutral")
+            return "neutral"
         for key, value, _ in _AI_TARGET_PROMPT:
             if choice in (key, value):
                 return value
@@ -92,7 +96,7 @@ def resolve_ai_target(cli_target: str | None = None) -> str:
         print(f"AI target: using REPO_AI_TARGET={env_target}")
         return env_target
 
-    if not sys.stdin.isatty():
+    if not can_prompt():
         print("AI target: non-interactive session detected, defaulting to neutral (set --ai-target or REPO_AI_TARGET to override)")
         return "neutral"
     return _prompt_ai_target()

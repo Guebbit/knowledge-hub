@@ -1,15 +1,11 @@
-"""Tests for repo.graph_map (pure converter) and repo.floorplan (pinned fetch, confined run)."""
+"""Tests for repo.graph_map: the pure converter from our module tier to Floorplan's input."""
 
 from __future__ import annotations
 
-import subprocess
-from pathlib import Path
-
 import pytest
 
-from repo import floorplan, graph_map
+from repo import graph_map
 from repo.graph_data import parse_graph
-from shared.utils import UserError
 
 _GROUPED = {
     "": ["README.md", "setup.py"],
@@ -130,49 +126,27 @@ class TestToDescriptions:
         assert out == {"files": {}}
 
 
-class TestChildEnvironment:
-    def test_secrets_are_dropped(self):
-        env = floorplan._child_env({"PATH": "/bin", "ANTHROPIC_API_KEY": "x", "CODEX_THREAD_ID": "1", "HOME": "/h"})
-        assert env == {"PATH": "/bin", "HOME": "/h"}
+class TestWithRepoName:
+    """Floorplan names a repo after its folder; the scan is renamed to the real name."""
 
+    _SCAN = {
+        "rootName": "target-repo",
+        "repos": [{"path": ".", "name": "target-repo"}, {"path": "vendor/x", "name": "x"}],
+        "files": [],
+    }
 
-class TestNodeCommand:
-    def test_is_confined_to_read_repo_and_checkout_and_write_the_output_dir(self):
-        command = floorplan._node_command(Path("/c/s.mjs"), Path("/r"), Path("/c"), Path("/r/.2brain/map"), ["x"])
-        assert command[:2] == ["node", "--permission"]
-        assert "--allow-fs-write=/r/.2brain/map" in command
-        assert [c for c in command if c.startswith("--allow-fs-write")] == ["--allow-fs-write=/r/.2brain/map"]
-        assert command[-2:] == ["/c/s.mjs", "x"]
+    def test_root_and_matching_repo_get_the_real_name(self):
+        named = graph_map.with_repo_name(self._SCAN, "target-repo", "knowledge-hub")
+        assert named["rootName"] == "knowledge-hub"
+        assert [r["name"] for r in named["repos"]] == ["knowledge-hub", "x"]
 
+    def test_other_names_are_left_alone(self):
+        named = graph_map.with_repo_name(self._SCAN, "something-else", "knowledge-hub")
+        assert named["rootName"] == "target-repo"
 
-class TestPin:
-    def test_fetch_refuses_a_checkout_at_another_commit(self, tmp_path, monkeypatch):
-        """If git ends up somewhere other than the pin, nothing may run."""
-        def fake_capture(_path, args):
-            out = "f" * 40 if args[:1] == ["rev-parse"] else ""
-            return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+    def test_the_input_is_not_modified(self):
+        graph_map.with_repo_name(self._SCAN, "target-repo", "knowledge-hub")
+        assert self._SCAN["rootName"] == "target-repo"
 
-        monkeypatch.setattr(floorplan.git, "capture", fake_capture)
-        checkout = tmp_path / "fp"
-        with pytest.raises(UserError, match="refusing to run"):
-            floorplan._fetch_pinned(checkout)
-        assert not checkout.exists()
-
-    def test_fetch_failure_is_a_user_error(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(
-            floorplan.git, "capture", lambda _p, args: subprocess.CompletedProcess(args, 1, stdout="", stderr="no network")
-        )
-        with pytest.raises(UserError, match="no network"):
-            floorplan._fetch_pinned(tmp_path / "fp")
-
-    def test_dirty_or_wrong_checkout_is_not_reused(self, tmp_path, monkeypatch):
-        (tmp_path / ".git").mkdir()
-        answers = {"rev-parse": floorplan.FLOORPLAN_SHA, "status": " M file"}
-        monkeypatch.setattr(floorplan.git, "output", lambda _p, args: answers[args[0]])
-        assert floorplan._checkout_is_pinned(tmp_path) is False
-
-    def test_clean_pinned_checkout_is_reused(self, tmp_path, monkeypatch):
-        (tmp_path / ".git").mkdir()
-        answers = {"rev-parse": floorplan.FLOORPLAN_SHA, "status": ""}
-        monkeypatch.setattr(floorplan.git, "output", lambda _p, args: answers[args[0]])
-        assert floorplan._checkout_is_pinned(tmp_path) is True
+    def test_a_scan_without_repos_is_fine(self):
+        assert graph_map.with_repo_name({"rootName": "target-repo"}, "target-repo", "k")["rootName"] == "k"

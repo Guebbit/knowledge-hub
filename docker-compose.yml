@@ -1,11 +1,3 @@
-# One image for every scripts-* service below, so `map-fetch` and `map-run` reuse
-# the image `scripts` builds instead of building their own copy.
-x-scripts-image: &scripts-image
-  build:
-    context: .
-    dockerfile: Dockerfile.scripts
-  image: localhost/knowledge-hub_scripts:latest
-
 services:
   ollama:
     image: ollama/ollama:latest
@@ -53,7 +45,10 @@ services:
 
 
   scripts:
-    <<: *scripts-image
+    build:
+      context: .
+      dockerfile: Dockerfile.scripts
+    image: localhost/knowledge-hub_scripts:latest
     # No persistent container — invoked via: docker compose run --rm scripts python /scripts/main.py ...
     # The 2brain.sh wrapper handles this automatically.
     volumes:
@@ -67,12 +62,6 @@ services:
       # global path (~/.graphify == /root/.graphify, container has no other
       # user); read-only since the container never needs to write it.
       - ./graphify/providers.json:/root/.graphify/providers.json:ro
-      # Claude Code CLI auth (backs graphify's "claude-cli" backend, used by
-      # a claude-code:* preset) — reuses your host Claude Code subscription
-      # login instead of a metered ANTHROPIC_API_KEY. Read-only: the
-      # container authenticates with these, never writes to them.
-      - /home/${LINUX_USERNAME}/.claude.json:/root/.claude.json:ro
-      - /home/${LINUX_USERNAME}/.claude/.credentials.json:/root/.claude/.credentials.json:ro
     environment:
       VAULT_PATH: /vault
       MODELS_PATH: /models
@@ -83,10 +72,20 @@ services:
       # Must equal the ollama service's OLLAMA_CONTEXT_LENGTH above: 2brain arch
       # uses it to keep CodeBoarding's prompts inside the server's real window.
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-32000}
+      # Only the presets listed here reach the container: a new PRESET_<NAME> in .env
+      # needs its own line (the Windows file loads the whole .env instead).
       DEFAULT_PRESET: ${DEFAULT_PRESET:-fast}
       PRESET_FAST: ${PRESET_FAST:-ollama:qwen3:8b}
       PRESET_DEEP: ${PRESET_DEEP:-openai:gpt-4o}
+      PRESET_SONNET: ${PRESET_SONNET:-}
       PRESET_COPILOT: ${PRESET_COPILOT:-}
+      # Claude Code CLI auth for claude-code:* presets (graphify's claude-cli
+      # backend and the wiki/query path) — a long-lived token from
+      # `claude setup-token`, billed to your Claude subscription.
+      # Why not bind-mount ~/.claude/.credentials.json: the host CLI replaces that
+      # file on every login refresh and revokes the old token, while a file mount
+      # keeps the old copy — long runs died with "401 OAuth access token has been revoked".
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-6}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -106,28 +105,10 @@ services:
       REPO_AI_TARGET: ${REPO_AI_TARGET:-}
       REPO_STALE_THRESHOLD: ${REPO_STALE_THRESHOLD:-5}
       REPO_WIKI_AUTO: ${REPO_WIKI_AUTO:-}
+      # 1 = never prompt; every question takes its documented default.
+      REPO_NONINTERACTIVE: ${REPO_NONINTERACTIVE:-}
     depends_on:
       - ollama
-
-  # ── `2brain map` runs third-party code (Floorplan), in two steps ──────────────
-  # Both services are deliberately bare: no vault, no models, no credentials, no
-  # API keys, no Ollama. The wrapper adds the mounts each step needs with -v.
-
-  # Step 1, the only step with network: fetch and verify the pinned checkout.
-  # Wrapper mounts the per-user cache at /floorplan, read-write.
-  map-fetch:
-    <<: *scripts-image
-    volumes:
-      - ./scripts:/scripts:ro
-
-  # Step 2: scan and build. No network at all (network_mode: none), so the
-  # third-party code cannot phone home. Wrapper mounts the repo read-only (only
-  # .2brain/map writable) and the cache at /floorplan read-only.
-  map-run:
-    <<: *scripts-image
-    network_mode: none
-    volumes:
-      - ./scripts:/scripts:ro
 
 volumes:
   ollama-data:

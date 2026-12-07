@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from repo import git, graph_query
+from repo import git, graph_query, start_page
 from repo import index as repo_index
 from repo import injection as repo_injection
 from repo import memory as repo_memory
@@ -20,6 +20,7 @@ from repo.execution import generate as execution_generate
 from repo.graph_data import Graph, load_model
 from repo.graphify import run_graphify
 from repo.state import baseline_head, refresh_state_layers, write_state
+from repo.vault import repo_display_name
 from shared import config
 from shared.providers import LlmTarget
 from shared.utils import UserError
@@ -122,6 +123,8 @@ def build_layers(repo_path: str, target: LlmTarget, *, mode: str, ai_target: str
         head=head,
     )
     injected = repo_injection.inject_for_target(repo_path, ai_target=ai_target, head=head)
+    # Root shortcut page; rewritten after every layer so it lists what exists.
+    start_page.refresh_browser_files(repo_path, repo_display_name(repo_path))
 
     _print_build_report(memory_report, index_meta, context_path, injected, ai_target)
     return _layer_records(index_meta, synced_entries, injected, runtime, ai_target)
@@ -150,15 +153,12 @@ def rebuild_pinned(
     refresh_state_layers(repo_path, pipeline=layers, head=pinned_head)
 
 
-def rebuild_at_head(
-    repo_path: str, target: LlmTarget, *, mode: str, ai_target: str, head: str | None = None
-) -> None:
-    """Rebuild the shared tail and advance the baseline to `head` (default: HEAD now).
+def rebuild_at_head(repo_path: str, target: LlmTarget, *, mode: str, ai_target: str, head: str) -> None:
+    """Rebuild the shared tail and advance the baseline to `head`.
 
-    For layers that own the baseline: graph, reindex and remember. Graph passes
-    the head it resolved *before* graphify ran.
+    Only the graph layer owns the baseline, because only graphify moves it.
+    It passes the head it resolved *before* graphify ran.
     """
-    head = git.resolve_head(repo_path) if head is None else head
     layers = build_layers(repo_path, target, mode=mode, ai_target=ai_target, head=head)
     write_state(repo_path, pipeline=layers, head=head)
 
@@ -184,7 +184,7 @@ def run_reindex(repo_path: str, target: LlmTarget, *, ai_target: str) -> None:
     """
     require_pipeline_artifacts(repo_path)
     execution_generate(repo_path)
-    rebuild_at_head(repo_path, target, mode="reindex", ai_target=ai_target)
+    rebuild_pinned(repo_path, target, mode="reindex", ai_target=ai_target)
 
 
 def run_remember(
@@ -205,7 +205,7 @@ def run_remember(
         index_revision=existing_revision,
     )
     print(f"Memory   : stored [{entry['kind']}] {entry['text']}")
-    rebuild_at_head(repo_path, target, mode="memory-update", ai_target=ai_target)
+    rebuild_pinned(repo_path, target, mode="memory-update", ai_target=ai_target)
 
 
 # `2brain structure` actions and how many positional arguments each takes

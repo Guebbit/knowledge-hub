@@ -8,7 +8,8 @@
 #   2brain --quick "topic" --preset deep
 #
 # Repo mode (one subcommand per category):
-#   2brain .                             # every layer: graph + wiki + arch (same as: 2brain all .)
+#   2brain .                             # every layer: graph + wiki + arch + map (same as: 2brain all .)
+#   2brain . --no-map                    # every layer except the visual map
 #   2brain all . --force-all             # every layer, rebuilt from scratch
 #   2brain graph .                       # graph layer only, for the current directory
 #   2brain graph ~/Work/my-repo          # graph pipeline for a specific repo
@@ -20,23 +21,24 @@
 #   2brain query . "how do I run tests?"
 #   2brain remember . "Use make test" --kind runbook
 #   2brain reindex .
-#   2brain wiki .                        # incremental LLM wiki (changed files + graph neighbors)
-#   2brain wiki . src/auth.ts src/db.ts  # target specific files (+ graph neighbors)
+#   2brain wiki .                        # incremental LLM wiki (every page whose source or neighbour hash is stale, or missing)
+#   2brain wiki . src/auth.ts src/db.ts  # limit the run to these files
 #   2brain wiki . --force-all            # full wiki rebuild
-#   2brain wiki . --dry-run              # preview which pages would regenerate
+#   2brain wiki . --plan              # preview which pages would regenerate
 #   2brain wiki . --no-mirror-vault      # skip the vault mirror (on by default when a vault exists)
 #   2brain . --exclude '**/*.test.ts'    # set the documented scope (persists to <repo>/.2brainignore)
 #   2brain . --include 'src/**,api/**'   # document only these paths
 #   2brain . --rescope                   # re-ask the include/exclude prompt
 #   2brain arch .                        # architecture layer: component pages + Mermaid diagrams (CodeBoarding)
 #   2brain arch . --force-all            # full re-analysis (ignore CodeBoarding incremental baseline)
-#   2brain arch . --dry-run              # report full-vs-incremental without calling the LLM
+#   2brain arch . --plan              # report full-vs-incremental without calling the LLM
+#   2brain map .                         # visual map only: .2brain/map/index.html (Floorplan, pinned)
 #
 # -q / --quick is recognised only as the first argument — that's what switches
 # into note mode. Anything else goes to repo mode, where a bare `2brain <repo>`
-# runs all three layers in order. Its graph step is incremental whenever
-# graphify output already exists, so re-running is cheap; --force-all rebuilds
-# every layer from scratch.
+# runs all three layers in order, then builds the visual map (--no-map skips it).
+# Its graph step is incremental whenever graphify output already exists, so
+# re-running is cheap; --force-all rebuilds every layer from scratch.
 #
 # `query` and `check` are pure-stdlib local reads (no graphify, no LLM, no
 # network), so by default they run directly on the host instead of paying for
@@ -69,8 +71,25 @@ for arg in "$@"; do
 done
 # ────────────────────────────────────────────────────────────────────────────────
 
-# Load .env so CONTAINER_ENGINE and other host-level vars are available.
-[[ -f "$ROOT/.env" ]] && set -a && source "$ROOT/.env" && set +a
+# Load .env for CONTAINER_ENGINE and compose interpolation. RULE: the caller's
+# environment wins; .env only fills variables that are not already set.
+# How: remember the exported env, source .env, then re-apply what was remembered.
+# (Top level on purpose: inside a function `declare -x` would only set locals.)
+if [[ -f "$ROOT/.env" ]]; then
+    CALLER_ENV="$(export -p)"
+    set -a
+    # shellcheck disable=SC1091
+    source "$ROOT/.env"
+    set +a
+    eval "$CALLER_ENV"
+    unset CALLER_ENV
+fi
+
+# No terminal on our stdin (pipe, CI, cron) -> tell compose not to allocate a
+# pty (-T). Otherwise podman-compose gives the container a pty nobody types
+# into, and any prompt hangs. REPO_NONINTERACTIVE=1 covers the rest.
+declare -a TTY_FLAGS=()
+[[ -t 0 ]] || TTY_FLAGS=(-T)
 
 ENGINE="${CONTAINER_ENGINE:-docker}"
 
@@ -111,6 +130,7 @@ if [[ "${1:-}" == "-q" || "${1:-}" == "--quick" ]]; then
     done
 
     exec "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm \
+        "${TTY_FLAGS[@]}" \
         "${EXTRA_VOLUMES[@]}" \
         scripts \
         python -u /scripts/main.py "${ARGS[@]}"
@@ -123,8 +143,9 @@ COMMANDS=" all graph check hook reindex query structure remember wiki arch map "
 # LLM, no network — everything else needs the container.
 LOCAL_SAFE=" query check structure "
 
-# --host / --container force the mode for this invocation; strip them out
-# before the arg scan below so they never get passed through to repo.py.
+# --host / --container force the mode for this invocation. Both are wrapper
+# flags: strip them out before the arg scan below so they never get passed
+# through to repo.py.
 FORCE_MODE=""
 declare -a FILTERED=()
 for arg in "$@"; do
@@ -159,7 +180,7 @@ for arg in "$@"; do
     INDEX=$((INDEX + 1))
 done
 
-# No directory argument given (e.g. bare '2brain' or '2brain wiki --dry-run') —
+# No directory argument given (e.g. bare '2brain' or '2brain wiki --plan') —
 # default to the current directory, same as explicitly passing '.'.
 if [[ -z "$REPO_PATH" ]]; then
     REPO_PATH="$(realpath .)"
@@ -202,11 +223,16 @@ if [[ "$MODE" == "auto" ]]; then
     fi
 fi
 
+# Per-user cache for pinned third-party downloads (Floorplan, Mermaid): fetched
+# at run time, kept outside every repo, never vendored.
+THIRD_PARTY_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/2brain/floorplan"
+
 if [[ "$MODE" == "host" ]]; then
     if HOST_PY="$(_host_python)"; then
         echo "mode: host (${SUBCOMMAND} is local-safe)"
         RESOLVED_ARGS=("${ARGS[@]/__REPO_PATH__/$REPO_PATH}")
-        exec env PYTHONPATH="$ROOT/scripts" "$HOST_PY" -u "$ROOT/scripts/repo.py" "${RESOLVED_ARGS[@]}"
+        exec env PYTHONPATH="$ROOT/scripts" FLOORPLAN_CACHE_DIR="$THIRD_PARTY_CACHE" \
+            "$HOST_PY" -u "$ROOT/scripts/repo.py" "${RESOLVED_ARGS[@]}"
     fi
     echo "mode: container (no usable host interpreter found — falling back)"
     MODE="container"
@@ -216,31 +242,15 @@ fi
 
 RESOLVED_ARGS=("${ARGS[@]/__REPO_PATH__//target-repo}")
 
-# `map` runs third-party code (Floorplan), so it gets its own two-step path:
-#   1. map-fetch: the ONLY container with network. Fetches the pinned commit into
-#      a per-user host cache, outside the repo.
-#   2. map-run:   NO network (network_mode: none in docker-compose.yml). The repo
-#      is read-only except .2brain/map, and the checkout is read-only, so
-#      Floorplan can neither phone home nor rewrite its own code.
-# Both services are bare: no vault, models, credentials or API keys.
-# REPO_HOST_PATH lets step 2 print a file:// URL that opens on the host.
-if [[ "$SUBCOMMAND" == "map" ]]; then
-    FLOORPLAN_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/2brain/floorplan"
-    mkdir -p "$FLOORPLAN_CACHE" "${REPO_PATH}/.2brain/map"
-    "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm --no-deps \
-        -v "${FLOORPLAN_CACHE}:/floorplan:rw" \
-        map-fetch \
-        python -u /scripts/repo.py map-fetch
-    exec "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm --no-deps \
-        -v "${REPO_PATH}:/target-repo:ro" \
-        -v "${REPO_PATH}/.2brain/map:/target-repo/.2brain/map:rw" \
-        -v "${FLOORPLAN_CACHE}:/floorplan:ro" \
-        -e "REPO_HOST_PATH=${REPO_PATH}" \
-        map-run \
-        python -u /scripts/repo.py "${RESOLVED_ARGS[@]}"
-fi
-
-"$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm \
+# Every subcommand runs in the one scripts container.
+#   - the cache is mounted at /floorplan (FLOORPLAN_CACHE_DIR's default);
+#     created first so the engine never makes it root-owned.
+#   - REPO_HOST_PATH lets the map print a file:// URL that opens on the host.
+mkdir -p "$THIRD_PARTY_CACHE"
+exec "$ENGINE" compose -f "$ROOT/docker-compose.yml" run --rm \
+    "${TTY_FLAGS[@]}" \
     -v "${REPO_PATH}:/target-repo:rw" \
+    -v "${THIRD_PARTY_CACHE}:/floorplan:rw" \
+    -e "REPO_HOST_PATH=${REPO_PATH}" \
     scripts \
     python -u /scripts/repo.py "${RESOLVED_ARGS[@]}"

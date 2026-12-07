@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 
+from repo.graph_labels import LABELS_FILENAME, StampOutcome, stamp_community_names
 from shared import config
 from shared.utils import UserError
 
@@ -29,8 +30,8 @@ BACKEND_MAP = {
     # requested graph JSON (see graphify/providers.json for details).
     "ollama": "ollama-json",
     # Shells out to the `claude` CLI (see Dockerfile.scripts) instead of the
-    # metered Anthropic API — uses the Claude Code subscription login
-    # bind-mounted in docker-compose.yml. graphify's claude-cli backend
+    # metered Anthropic API — uses the Claude subscription token passed as
+    # CLAUDE_CODE_OAUTH_TOKEN (docker-compose.yml). graphify's claude-cli backend
     # ignores the generic --model flag entirely; the model must be passed
     # via GRAPHIFY_CLAUDE_CLI_MODEL instead (see _graphify_env).
     "claude-code": "claude-cli",
@@ -172,6 +173,20 @@ def _run_cluster_only(repo_path: str, backend: str, provider: str, model: str, e
         raise UserError(f"graphify cluster-only exited with code {returncode}")
 
 
+def _stamp_names(repo_path: str) -> None:
+    """Copy graphify's community names into graph.json and say what happened.
+
+    graphify's `update` leaves most nodes unnamed (see repo/graph_labels.py), so
+    this runs after every graphify call. A skipped step is reported, never fatal.
+    """
+    out = Path(repo_path) / config.GRAPHIFY_OUT
+    stamp = stamp_community_names(out / "graph.json", out / LABELS_FILENAME)
+    if stamp.outcome is StampOutcome.STAMPED:
+        print(f"Graphify : named {stamp.renamed} node(s) from {LABELS_FILENAME}")
+    elif stamp.outcome in (StampOutcome.NO_LABELS, StampOutcome.INCOMPLETE_LABELS):
+        print(f"Graphify : community names not applied ({stamp.outcome.value}) — graph.json left as graphify wrote it")
+
+
 def run_graphify(repo_path: str, provider: str, model: str, update: bool) -> None:
     """Run graphify (`update` or `extract` + `cluster-only`) and neutralize its advice text."""
     backend = BACKEND_MAP.get(provider)
@@ -193,6 +208,7 @@ def run_graphify(repo_path: str, provider: str, model: str, update: bool) -> Non
     if not update:
         _run_cluster_only(repo_path, backend, provider, model, env)
 
+    _stamp_names(repo_path)
     neutralize_graphify_advice(repo_path)
 
 

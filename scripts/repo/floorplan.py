@@ -1,21 +1,13 @@
 """
 Fetch and run Floorplan (https://github.com/haydenschmitty/floorplan, MIT).
 
-This is third-party code that we execute, so every step is defensive:
+Third-party code we execute, under CLAUDE.md "Third-party software":
 
 - PINNED: one full 40-char commit SHA. A commit id is content-addressed, so
   checking `git rev-parse HEAD` against the pin proves the code is the code we
   audited (docs/graph-map.md). Anything else aborts before node runs.
-- NOT VENDORED: fetched at generate time into a per-user cache dir; nothing is
+- NOT VENDORED: fetched at run time into a per-user cache dir; nothing is
   copied into this repo.
-- TWO STEPS: `fetch_floorplan` is the only step that needs the network and the
-  only one that may write the checkout. `pinned_scripts` (the run step) only
-  verifies it. The wrapper runs them in separate containers: the run container
-  has no network and mounts the checkout read-only.
-- CONFINED: node runs with its permission model on. It may read the repo and
-  the checkout, write only the map output dir, and nothing else on disk. That
-  dir is NOT the checkout, so Floorplan cannot rewrite its own code.
-- SCRUBBED ENV: no API keys or tokens reach the child process.
 
 Which scripts run: scan.mjs and build.mjs. Both are plain Node, need no AI.
 """
@@ -41,10 +33,6 @@ _SCRIPTS_SUBPATH = Path("skills/floorplan/scripts")
 
 # Seconds one node step may run before it is killed.
 _NODE_TIMEOUT = 600
-
-# Environment names the child may see. Everything else (API keys, tokens,
-# CODEX_* markers) is dropped.
-_ALLOWED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 
 
 def _git_step(checkout: Path, args: list[str], *, action: str) -> str:
@@ -88,80 +76,29 @@ def checkout_dir(cache_root: Path) -> Path:
     return cache_root / FLOORPLAN_SHA
 
 
-def fetch_floorplan(cache_root: Path) -> Path:
-    """FETCH STEP (network, writes the cache): make sure the pinned checkout exists and is clean.
+def pinned_scripts(cache_root: Path) -> Path:
+    """The scripts directory of the verified pinned checkout, fetching it first when needed.
 
-    Returns the checkout. A checkout at another commit or with local changes is
-    thrown away and fetched again, so a tampered cache never survives a fetch.
+    A checkout at another commit or with local changes is thrown away and
+    fetched again, so a tampered cache never runs.
     """
     checkout = checkout_dir(cache_root)
     if not _checkout_is_pinned(checkout):
         print(f"Map      : fetching Floorplan {FLOORPLAN_SHA[:8]} (pinned)")
         _fetch_pinned(checkout)
-    return checkout
-
-
-def pinned_scripts(cache_root: Path) -> Path:
-    """RUN STEP (no network, read-only cache): the scripts directory of the verified checkout.
-
-    Never fetches. A missing or modified checkout is an error, because this
-    step may not repair it and must not run unverified code.
-    """
-    checkout = checkout_dir(cache_root)
-    if not _checkout_is_pinned(checkout):
-        raise UserError(
-            f"no verified Floorplan {FLOORPLAN_SHA[:8]} in {cache_root}; "
-            "run `2brain map`, which fetches it first"
-        )
     return checkout / _SCRIPTS_SUBPATH
 
 
-def _child_env(environ: dict[str, str]) -> dict[str, str]:
-    """The allow-listed subset of `environ` the node process gets."""
-    return {name: environ[name] for name in _ALLOWED_ENV if name in environ}
-
-
-def _node_command(script: Path, repo: Path, checkout: Path, out_dir: Path, args: list[str]) -> list[str]:
-    """The node argv for one Floorplan script, confined by node's permission model.
-
-    node --permission: deny everything not granted below (Node 22.13+).
-      --allow-fs-read=<dir>   may read the repo and the Floorplan checkout
-      --allow-fs-write=<dir>  may write the map output dir only
-      --allow-child-process   needed: Floorplan runs read-only `git ls-files` etc.
-    https://nodejs.org/docs/latest-v22.x/api/permissions.html
-    """
-    return [
-        "node",
-        "--permission",
-        f"--allow-fs-read={repo}",
-        f"--allow-fs-read={checkout}",
-        f"--allow-fs-write={out_dir}",
-        "--allow-child-process",
-        str(script),
-        *args,
-    ]
-
-
-def run_script(
-    scripts: Path, name: str, *, repo: Path, out_dir: Path, args: list[str], environ: dict[str, str]
-) -> str:
+def run_script(scripts: Path, name: str, *, repo: Path, args: list[str]) -> str:
     """Run one Floorplan script and return its stdout; UserError on failure.
 
     subprocess.run: capture_output collects the output, text decodes it,
     timeout kills a hung run, cwd keeps relative paths inside the repo.
     https://docs.python.org/3/library/subprocess.html#subprocess.run
     """
-    checkout = scripts.parents[2]
-    command = _node_command(scripts / name, repo, checkout, out_dir, [str(repo), *args])
+    command = ["node", str(scripts / name), str(repo), *args]
     try:
-        result = subprocess.run(
-            command,
-            cwd=repo,
-            env=_child_env(environ),
-            capture_output=True,
-            text=True,
-            timeout=_NODE_TIMEOUT,
-        )
+        result = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=_NODE_TIMEOUT)
     except FileNotFoundError as exc:
         raise UserError("node is not installed; run `2brain map` through the container") from exc
     except subprocess.TimeoutExpired as exc:

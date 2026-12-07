@@ -240,7 +240,7 @@ class TestWikiPageChunks:
         out = Path(repo) / ".2brain"
         _touch(
             out / "llm-wiki" / "scripts" / "a.py.md",
-            "---\nsource: scripts/a.py\nsha256: "
+            "---\nsource: scripts/a.py\nsource_sha256: "
             + "f" * 64
             + "\nmodel: ollama:qwen3:8b\n---\n\nThis module parses the configuration file at startup.\n",
         )
@@ -263,7 +263,7 @@ class TestWikiPageChunks:
         digest = "f" * 64
         _touch(
             out / "llm-wiki" / "scripts" / "a.py.md",
-            f"---\nsource: scripts/a.py\nsha256: {digest}\nmodel: ollama:qwen3:8b\n---\n\nReal prose only.\n",
+            f"---\nsource: scripts/a.py\nsource_sha256: {digest}\nmodel: ollama:qwen3:8b\n---\n\nReal prose only.\n",
         )
 
         chunks = index._build_chunk_records(
@@ -275,7 +275,7 @@ class TestWikiPageChunks:
         text = "\n".join(c["text"] for c in chunks)
 
         assert digest not in text
-        assert "sha256" not in text
+        assert "source_sha256" not in text
         assert "generated_at" not in text
         assert "Real prose only." in text
 
@@ -374,7 +374,7 @@ class TestQueryFindsTheObviousAnswer:
         for i in range(5):
             _touch(
                 out / "llm-wiki" / f"tests/case{i}.test.ts.md",
-                f"---\nsource: tests/case{i}.test.ts\nsha256: {'a' * 64}\nmodel: x\n---\n\n"
+                f"---\nsource: tests/case{i}.test.ts\nsource_sha256: {'a' * 64}\nmodel: x\n---\n\n"
                 f"## Purpose\nChecks behavior number {i} of the widget subsystem in isolation.\n",
             )
 
@@ -397,7 +397,7 @@ class TestQueryFindsTheObviousAnswer:
             graph_files.append(page)
             _touch(
                 out / "llm-wiki" / f"{page}.md",
-                f"---\nsource: {page}\nsha256: {'a' * 64}\nmodel: x\n---\n\n"
+                f"---\nsource: {page}\nsource_sha256: {'a' * 64}\nmodel: x\n---\n\n"
                 "## Purpose\nImplements this module, following the strategic-ddd.md approach.\n",
             )
         _write_graph(root, graph_files)
@@ -436,7 +436,7 @@ class TestExpansionRequiresAConfidentSeed:
         _touch(out / "EXECUTION.md", "alpha beta gamma delta epsilon zeta eta theta\n")
         _touch(
             out / "llm-wiki" / "src" / "a.py.md",
-            f"---\nsource: src/a.py\nsha256: {'a' * 64}\nmodel: x\n---\n\n"
+            f"---\nsource: src/a.py\nsource_sha256: {'a' * 64}\nmodel: x\n---\n\n"
             "alpha beta gamma delta epsilon zeta eta theta\n",
         )
 

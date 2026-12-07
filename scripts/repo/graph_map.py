@@ -179,3 +179,24 @@ def to_descriptions(purposes: dict[str, str], code_files: set[str]) -> dict[str,
         if sentence and path in code_files:
             files[path] = {"description": sentence}
     return {"files": files}
+
+
+def with_repo_name(scan: dict[str, object], mount_name: str, real_name: str) -> dict[str, object]:
+    """A copy of Floorplan's scan with the container mount name replaced by the real repo name.
+
+    Floorplan names a repository after its FOLDER, and the container mounts every
+    repo at the same generic folder (`/target-repo`), so its panel would call every
+    project "target-repo". Renaming the scan between its two steps fixes the label
+    without touching the mount: the mount layout is what keeps the repo read-only,
+    so it stays exactly as it was audited.
+    """
+    named = dict(scan)
+    if named.get("rootName") == mount_name:
+        named["rootName"] = real_name
+    repos = scan.get("repos")
+    if isinstance(repos, list):
+        named["repos"] = [
+            {**repo, "name": real_name} if isinstance(repo, dict) and repo.get("name") == mount_name else repo
+            for repo in repos
+        ]
+    return named

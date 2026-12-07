@@ -119,9 +119,8 @@ def refresh_state_layers(repo_path: str, *, pipeline: dict[str, object], head: s
 def baseline_head(repo_path: str) -> str:
     """The recorded baseline commit, read without the 'state not found' chatter.
 
-    `2brain all` has to capture the baseline *before* the graph layer overwrites
-    it, at a point where a missing state file is the normal first-run case and
-    not worth warning about.
+    Layers that do not run graphify pin this so their state write cannot move
+    the baseline; a missing state file (first run) is normal and silent.
     """
     state = load_state(repo_path) or {}
     return str(state.get("head", "")).strip()
@@ -173,25 +172,6 @@ def changed_files_since(repo_path: str, base_commit: str) -> set[str]:
     if status.returncode == 0 and status.stdout:
         changed.update(p for p in parse_porcelain_z(status.stdout) if not is_generated_path(p))
     return changed
-
-
-def changed_files_since_commit(repo_path: str, base_commit: str) -> set[str] | None:
-    """Files changed since base_commit, or None when the commit is unusable here."""
-    if not base_commit or not git.in_repo(repo_path):
-        return None
-    if git.capture(repo_path, ["cat-file", "-e", f"{base_commit}^{{commit}}"]).returncode != 0:
-        return None
-    return changed_files_since(repo_path, base_commit)
-
-
-def baseline_changed_files(repo_path: str) -> set[str] | None:
-    """Files changed since the state-file baseline, or None if no usable baseline exists."""
-    if not git.in_repo(repo_path):
-        return None
-    state = read_state(repo_path)
-    if not state:
-        return None
-    return changed_files_since_commit(repo_path, str(state.get("head", "")).strip())
 
 
 def check(repo_path: str) -> int:

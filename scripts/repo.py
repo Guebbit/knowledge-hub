@@ -3,7 +3,8 @@
 2brain — repository intelligence pipeline for any codebase.
 
 Usage (via 2brain.sh alias) — one subcommand per category:
-  2brain .                                # every layer: graph + wiki + arch (same as: 2brain all .)
+  2brain .                                # every layer: graph + wiki + arch + map (same as: 2brain all .)
+  2brain . --no-map                       # every layer except the visual map
   2brain all . --force-all                # every layer, rebuilt from scratch
   2brain graph .                          # graph layer only (extract + execution + index + AI injection)
   2brain graph . --update                 # incremental graphify update + orchestration
@@ -13,22 +14,23 @@ Usage (via 2brain.sh alias) — one subcommand per category:
   2brain structure . path src/a.ts src/b.ts   # how does a reach b? (JSON; also: overview, find WORDS, show REF)
   2brain remember . "Use pytest -q for unit tests" --kind runbook
   2brain reindex .                        # rebuild semantic index + selected AI injection from existing artifacts
-  2brain wiki .                           # incremental LLM wiki (changed files + 2-hop graph neighbors)
-  2brain wiki . src/auth.ts src/db.ts     # target specific files (+ their graph neighbors)
-  2brain wiki . --force-all               # full wiki rebuild (ignore cache and baseline)
-  2brain wiki . --dry-run                 # list pages that would be regenerated (no LLM calls)
+  2brain wiki .                           # incremental LLM wiki (regenerates pages whose source or neighbour hash is stale, or missing)
+  2brain wiki . src/auth.ts src/db.ts     # limit the run to specific files
+  2brain wiki . --force-all               # full wiki rebuild (ignore the page hashes)
+  2brain wiki . --plan                      # list pages that would be regenerated (no LLM calls)
   2brain wiki . --no-mirror-vault         # skip the vault mirror (on by default when a vault exists)
   2brain . --exclude '**/*.test.ts'       # set the documented scope (persists to <repo>/.2brainignore)
   2brain . --include 'src/**,api/**'      # document only these paths
   2brain . --rescope                      # re-ask the include/exclude prompt
-  2brain map .                            # opt-in visual map: .2brain/map/index.html (Floorplan, pinned; never part of `all`)
+  2brain map .                            # visual map only: .2brain/map/index.html (Floorplan, pinned)
   2brain arch .                           # architecture layer: component pages + Mermaid diagrams (CodeBoarding)
   2brain arch . --force-all               # full re-analysis (ignore CodeBoarding incremental baseline)
-  2brain arch . --dry-run                 # report full-vs-incremental without calling the LLM
+  2brain arch . --plan                      # report full-vs-incremental without calling the LLM
 
-A bare `2brain <repo>` runs all three layers in order. Its graph step is
-incremental whenever graphify output already exists, so re-running is cheap;
---force-all rebuilds every layer from scratch.
+A bare `2brain <repo>` runs all three layers in order, then builds the visual
+map (`--no-map` skips it). Its graph step is incremental whenever graphify output
+already exists, so re-running is cheap; --force-all rebuilds every layer from
+scratch.
 
 The wiki step also builds the module tier (repo/modules.py): one note per
 meaningful directory, written from the per-file pages. That tier and the arch
@@ -52,7 +54,7 @@ from repo.commands import LayerTargets, run_all, run_arch, run_wiki
 from repo.hook import install_hook
 from repo.injection import AI_TARGETS
 from repo.layers import STRUCTURE_ACTIONS, run_graph, run_query, run_reindex, run_remember, run_structure
-from repo.map_command import run_map, run_map_fetch
+from repo.map_command import run_map
 from repo.options import RunOptions, resolve_ai_target, resolve_mirror_vault
 from repo.presets import ARCH_PRESET_KEYS, GRAPH_PRESET_KEYS, WIKI_PRESET_KEYS, resolve_preset
 from repo.state import check
@@ -92,18 +94,18 @@ def _announce_target(target: LlmTarget) -> None:
 
 
 def _announce_run(options: RunOptions) -> None:
-    """Print the AI target and vault line for a real (non-dry) run."""
+    """Print the AI target and vault line for a real (non-plan) run."""
     print(f"AI target: {options.ai_target}")
     print(f"Vault    : {config.VAULT_PATH if options.mirror_vault else 'mirroring off'}")
 
 
 def _run_options(args: argparse.Namespace) -> RunOptions:
-    """Resolve the shared run options from the flags; a dry run skips the AI-target prompt."""
+    """Resolve the shared run options from the flags; a plan run skips the AI-target prompt."""
     mirror_vault, mirror_explicit = resolve_mirror_vault(args.mirror_vault)
     return RunOptions(
-        ai_target="neutral" if args.dry_run else resolve_ai_target(args.ai_target),
+        ai_target="neutral" if args.plan_only else resolve_ai_target(args.ai_target),
         force_all=args.force_all,
-        dry_run=args.dry_run,
+        plan_only=args.plan_only,
         mirror_vault=mirror_vault,
         mirror_explicit=mirror_explicit,
     )
@@ -115,7 +117,7 @@ def _cmd_all(args: argparse.Namespace) -> int:
     options = RunOptions(
         ai_target=resolve_ai_target(args.ai_target),
         force_all=args.force_all,
-        dry_run=False,
+        plan_only=False,
         mirror_vault=mirror_vault,
         mirror_explicit=mirror_explicit,
     )
@@ -137,8 +139,7 @@ def _cmd_all(args: argparse.Namespace) -> int:
         wiki=settle(resolve_preset(args.preset, WIKI_PRESET_KEYS)),
         arch=settle(resolve_preset(args.preset, ARCH_PRESET_KEYS)),
     )
-    run_all(args.repo, targets, options, scope=scope)
-    return 0
+    return run_all(args.repo, targets, options, scope=scope, build_map=not args.no_map)
 
 
 def _cmd_graph(args: argparse.Namespace) -> int:
@@ -183,13 +184,8 @@ def _cmd_structure(args: argparse.Namespace) -> int:
 
 
 def _cmd_map(args: argparse.Namespace) -> int:
-    """`2brain map`: build the opt-in visual map with Floorplan."""
+    """`2brain map`: build the visual map with Floorplan."""
     return run_map(args.repo)
-
-
-def _cmd_map_fetch(_args: argparse.Namespace) -> int:
-    """`map-fetch`: the wrapper's network step; fetch and verify the pinned Floorplan."""
-    return run_map_fetch()
 
 
 def _cmd_remember(args: argparse.Namespace) -> int:
@@ -213,11 +209,11 @@ def _cmd_wiki(args: argparse.Namespace) -> int:
         cli_include=args.include,
         cli_exclude=args.exclude,
         rescope=args.rescope,
-        interactive=not args.dry_run,
+        interactive=not args.plan_only,
     )
     _announce_target(target)
     print(f"Scope    : {scope.describe()}")
-    if not options.dry_run:
+    if not options.plan_only:
         _announce_run(options)
     run_wiki(args.repo, target, options, scope=scope, target_files=args.files)
     print_summary(f"2brain wiki · {repo_display_name(args.repo)}")
@@ -229,7 +225,7 @@ def _cmd_arch(args: argparse.Namespace) -> int:
     target = _target_for(args.preset, ARCH_PRESET_KEYS)
     options = _run_options(args)
     _announce_target(target)
-    if not options.dry_run:
+    if not options.plan_only:
         _announce_run(options)
     run_arch(args.repo, target, options)
     print_summary(f"2brain arch · {repo_display_name(args.repo)}")
@@ -246,7 +242,6 @@ _HANDLERS: dict[str, Handler] = {
     "query": _cmd_query,
     "structure": _cmd_structure,
     "map": _cmd_map,
-    "map-fetch": _cmd_map_fetch,
     "remember": _cmd_remember,
     "wiki": _cmd_wiki,
     "arch": _cmd_arch,
@@ -302,20 +297,21 @@ def _add_force_all(parser: argparse.ArgumentParser, help_text: str) -> None:
     parser.add_argument("--force-all", action="store_true", help=help_text)
 
 
-def _add_dry_run(parser: argparse.ArgumentParser, help_text: str) -> None:
-    """--dry-run; the help text says what is reported instead of run."""
-    parser.add_argument("--dry-run", action="store_true", help=help_text)
+def _add_plan(parser: argparse.ArgumentParser, help_text: str) -> None:
+    """--plan; not a rehearsal: it reports what would run and skips the checks a real run needs."""
+    parser.add_argument("--plan", dest="plan_only", action="store_true", help=help_text)
 
 
 def _add_all_command(subparsers: argparse._SubParsersAction) -> None:
     """The `all` command: every layer in order."""
-    parser = subparsers.add_parser("all", help="Run every layer in order: graph + wiki + arch (the default when no COMMAND is given)")
+    parser = subparsers.add_parser("all", help="Run every layer in order: graph + wiki + arch + map (the default when no COMMAND is given)")
     _add_repo_argument(parser)
     _add_force_all(parser, "Rebuild every layer from scratch (full graph extract, full wiki, full arch re-analysis)")
     _add_preset(parser, "Override the preset for all three layers (e.g. fast, deep)")
     _add_ai_target(parser)
     _add_scope_arguments(parser)
     _add_mirror_vault(parser, "wiki and architecture pages")
+    parser.add_argument("--no-map", action="store_true", help="Skip the visual map step")
 
 
 def _add_graph_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -365,20 +361,13 @@ def _add_memory_commands(subparsers: argparse._SubParsersAction) -> None:
     _add_ai_target(remember)
 
 
-# Commands only the wrapper scripts call. They are real parser commands but never
-# something a user types, so the wrappers' command lists leave them out.
-INTERNAL_COMMANDS = frozenset({"map-fetch"})
-
-
 def _add_map_command(subparsers: argparse._SubParsersAction) -> None:
-    """The opt-in visual map command."""
+    """The visual map command (also the last step of `all`)."""
     map_parser = subparsers.add_parser(
         "map",
-        help=f"Build a visual map ({config.MAP_DIR}/index.html) with Floorplan; fetches pinned third-party code, opt-in",
+        help=f"Build a visual map ({config.MAP_DIR}/index.html) with Floorplan; fetches pinned third-party code (also the last step of `all`)",
     )
     _add_repo_argument(map_parser)
-    # Internal: the wrapper runs this first, in the only container that has network.
-    subparsers.add_parser("map-fetch", help=argparse.SUPPRESS)
 
 
 def _add_llm_layer_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -386,9 +375,9 @@ def _add_llm_layer_commands(subparsers: argparse._SubParsersAction) -> None:
     out = config.OUT_DIR
     wiki = subparsers.add_parser("wiki", help=f"Generate/update both wiki tiers ({out}/llm-wiki/ per-file + {out}/modules/ per-directory) incrementally via LLM")
     _add_repo_argument(wiki)
-    wiki.add_argument("files", nargs="*", metavar="FILE", help="Optional explicit files to regenerate (plus their graph neighbors)")
-    _add_force_all(wiki, "Full rebuild, ignoring cache and baseline")
-    _add_dry_run(wiki, "List pages that would regenerate, without calling the LLM")
+    wiki.add_argument("files", nargs="*", metavar="FILE", help="Optional explicit files to limit the run to")
+    _add_force_all(wiki, "Full rebuild, ignoring the page hashes")
+    _add_plan(wiki, "Only list the pages that would regenerate, and why. Checks the provider credential, but calls no LLM (so a wrong model or unreachable server goes unnoticed), asks no scope/AI-target questions and writes nothing")
     _add_scope_arguments(wiki)
     _add_mirror_vault(wiki, "wiki pages (Projects/<repo-name>/Generated)")
     _add_preset(wiki, "Override REPO_PRESET_WIKI (e.g. fast, deep)")
@@ -397,7 +386,7 @@ def _add_llm_layer_commands(subparsers: argparse._SubParsersAction) -> None:
     arch = subparsers.add_parser("arch", help=f"Generate/update the architecture layer ({out}/arch/): component pages + Mermaid diagrams via CodeBoarding")
     _add_repo_argument(arch)
     _add_force_all(arch, "Full re-analysis, ignoring the CodeBoarding incremental baseline")
-    _add_dry_run(arch, "Report whether a full or incremental run would happen, without calling the LLM")
+    _add_plan(arch, "Only report whether a full or incremental run would happen, with a time estimate. Checks the provider credential, but starts no CodeBoarding run (so a wrong model or unreachable server goes unnoticed), asks no AI-target question and writes nothing")
     _add_mirror_vault(arch, "architecture pages (Projects/<repo-name>/Generated/Architecture)")
     _add_preset(arch, "Override REPO_PRESET_ARCH (e.g. fast, deep)")
     _add_ai_target(arch)
@@ -423,10 +412,8 @@ def main() -> None:
     parser, commands = _build_parser()
     args = parser.parse_args(_with_default_command(sys.argv[1:], commands))
 
-    # `map-fetch` has no repo; every other command does.
-    repo = getattr(args, "repo", None)
-    if repo is not None and not Path(repo).is_dir():
-        die(f"not a directory: {repo}")
+    if not Path(args.repo).is_dir():
+        die(f"not a directory: {args.repo}")
 
     # Commands raise UserError for anything the user should read about; this is the one place it becomes an exit.
     try:

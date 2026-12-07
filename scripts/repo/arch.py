@@ -550,9 +550,9 @@ def _mirror_pages(repo_path: str) -> tuple[list[str], list[str]]:
 
 @dataclass(frozen=True)
 class ArchSummary:
-    """What an arch run did. Dry runs fill `estimated_seconds`; real runs fill the rest."""
+    """What an arch run did. Plan-only runs fill `estimated_seconds`; real runs fill the rest."""
 
-    dry_run: bool
+    plan_only: bool
     mode: str
     file_count: int
     estimated_seconds: float = 0.0
@@ -562,13 +562,13 @@ class ArchSummary:
     removed: list[str] = field(default_factory=list)
 
 
-def _dry_run_summary(incremental: bool, force_all: bool, file_count: int, prior_rate: float | None) -> ArchSummary:
+def _plan_summary(incremental: bool, force_all: bool, file_count: int, prior_rate: float | None) -> ArchSummary:
     """Report which mode a real run would pick and why, without calling the LLM."""
     mode = "incremental" if incremental else "full"
     reason = "baseline present" if incremental else ("--force-all" if force_all else "no baseline yet")
     print(f"Arch     : would run codeboarding {mode} ({reason}) — no LLM calls made")
     estimate = _print_estimate(file_count, prior_rate)
-    return ArchSummary(dry_run=True, mode=mode, file_count=file_count, estimated_seconds=estimate)
+    return ArchSummary(plan_only=True, mode=mode, file_count=file_count, estimated_seconds=estimate)
 
 
 def generate(
@@ -576,7 +576,7 @@ def generate(
     target: LlmTarget,
     *,
     force_all: bool = False,
-    dry_run: bool = False,
+    plan_only: bool = False,
     prior_rate: float | None = None,
 ) -> ArchSummary:
     """Generate/update the architecture layer and return a summary.
@@ -589,8 +589,12 @@ def generate(
     incremental = _has_baseline(repo_path) and not force_all
     file_count = _count_candidate_files(repo_path)
 
-    if dry_run:
-        return _dry_run_summary(incremental, force_all, file_count, prior_rate)
+    # Same provider/credential gate the real run hits, so a plan never promises
+    # a run that would fail (e.g. claude-code, which CodeBoarding can't use).
+    _provider_credentials(target.provider)
+
+    if plan_only:
+        return _plan_summary(incremental, force_all, file_count, prior_rate)
 
     estimate = _print_estimate(file_count, prior_rate)
     start = time.monotonic()
@@ -617,7 +621,7 @@ def generate(
         print(f"Arch     : pruned {_ARCH_SUBPATH}/{name}")
 
     return ArchSummary(
-        dry_run=False,
+        plan_only=False,
         mode=mode,
         file_count=file_count,
         estimated_seconds=estimate,

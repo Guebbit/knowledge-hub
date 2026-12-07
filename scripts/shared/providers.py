@@ -60,6 +60,7 @@ _CREDENTIAL_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "anthropic": ("ANTHROPIC_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "copilot-cli": _COPILOT_TOKEN_ENV_KEYS,
+    "claude-code": ("CLAUDE_CODE_OAUTH_TOKEN",),
 }
 _CREDENTIAL_HELP: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY not set — add it to .env",
@@ -73,6 +74,10 @@ _CREDENTIAL_HELP: dict[str, str] = {
         "No Copilot token found — set COPILOT_GITHUB_TOKEN in .env to a "
         "fine-grained PAT (github_pat_...) with the account-level "
         '"Copilot Requests" permission. Classic ghp_ tokens are not accepted.'
+    ),
+    "claude-code": (
+        "CLAUDE_CODE_OAUTH_TOKEN not set — run `claude setup-token` on the host "
+        "and put the printed token in .env (it uses your Claude subscription)."
     ),
 }
 
@@ -222,8 +227,8 @@ def _run_cli(cmd: list[str], *, name: str, hint: str, timeout: int, cwd: str | N
 def _call_claude_code(prompt: str, model: str) -> str:
     """Route through the `claude` CLI instead of the Anthropic API.
 
-    Uses whatever Claude Code login/subscription is active on this machine —
-    no ANTHROPIC_API_KEY needed, no per-token API billing. Trade-off: spawns a
+    Authenticates with CLAUDE_CODE_OAUTH_TOKEN (a `claude setup-token` token on
+    your Claude subscription) — no ANTHROPIC_API_KEY needed, no per-token API billing. Trade-off: spawns a
     fresh CLI process per call and is slower than a direct API request.
     """
     res = _run_cli(
@@ -232,13 +237,38 @@ def _call_claude_code(prompt: str, model: str) -> str:
         hint="install Claude Code: https://docs.claude.com/claude-code",
         timeout=CLAUDE_CODE_TIMEOUT,
     )
-    if res.returncode != 0:
-        raise LlmError(f"claude CLI exited {res.returncode}: {res.stderr.strip()}")
+    payload = _parse_claude_json(res.stdout)
+    if res.returncode != 0 or payload.get("is_error"):
+        raise LlmError(f"claude CLI exited {res.returncode}: {_claude_failure_detail(res, payload)}")
 
+    if "result" not in payload:
+        raise LlmError("claude CLI returned unexpected output — could not parse 'result' field")
+    return payload["result"]
+
+
+def _parse_claude_json(stdout: str) -> dict:
+    """The `--output-format json` envelope, or {} when stdout is not that JSON object."""
     try:
-        return json.loads(res.stdout)["result"]
-    except (json.JSONDecodeError, KeyError) as exc:
-        raise LlmError("claude CLI returned unexpected output — could not parse 'result' field") from exc
+        payload = json.loads(stdout)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _claude_failure_detail(res: subprocess.CompletedProcess[str], payload: dict) -> str:
+    """Why a `claude -p` call failed, from both streams.
+
+    Why both: in JSON mode the real error is the envelope's `result` on stdout.
+    Stderr alone can hold only a harmless warning (e.g. `unrecognized_model`
+    from a CLI older than the model), which then reads like the cause.
+    """
+    stdout_reason = payload.get("result") or res.stdout.strip()[-2000:]
+    parts = [
+        f"result: {stdout_reason}" if stdout_reason else "",
+        f"api_error_status: {payload['api_error_status']}" if payload.get("api_error_status") else "",
+        f"stderr: {res.stderr.strip()}" if res.stderr.strip() else "",
+    ]
+    return " | ".join(p for p in parts if p) or "no output on stdout or stderr"
 
 
 def _call_copilot_cli(prompt: str, model: str) -> str:

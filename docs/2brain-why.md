@@ -12,7 +12,7 @@ Only two of the three layers are — and only on the first run.
 | `wiki` | expensive on first run | one LLM call per source file → one page per file | so files are understood once instead of re-read every time |
 | `arch` | expensive on first run | one LLM-backed analysis (CodeBoarding) → component pages + Mermaid diagrams | so you can see how the whole system fits together, not just one file at a time |
 
-After the first run, `wiki` and `arch` are incremental: `wiki` only regenerates pages for files that changed since last time (an unchanged file is a cache hit — zero tokens), and `arch` only re-analyzes what changed. A repeat `2brain <repo>` run on an otherwise-untouched repo is close to free.
+After the first run, `wiki` and `arch` are incremental: `wiki` only regenerates pages whose source file hash changed since the page was written (an unchanged file is a cache hit — zero tokens), and `arch` only re-analyzes what changed. A repeat `2brain <repo>` run on an otherwise-untouched repo is close to free.
 
 > Not sure it's worth it yet? Run `2brain graph <repo>` alone first. It's cheap, and on a repo big enough to need it (500+ graph nodes) it gives you `GRAPH_REPORT.md` — readable in 30 seconds. Add `wiki` and `arch` once you actually want file-level or system-level detail, not before.
 
@@ -49,7 +49,7 @@ graph  →  wiki  →  arch
 
 Each layer builds on the one before it — `wiki` pages reference the graph's dependency info, and `arch` groups wiki pages into components. `wiki` and `arch` output is also folded back into the graph's semantic index, so `2brain query` can retrieve from all three at once.
 
-A bare `2brain <repo>` runs all three in order. Run one layer on its own with `2brain graph <repo>` / `2brain wiki <repo>` / `2brain arch <repo>`.
+A bare `2brain <repo>` runs all three in order, then builds the visual map (`--no-map` skips it). Run one layer on its own with `2brain graph <repo>` / `2brain wiki <repo>` / `2brain arch <repo>`.
 
 ## When to actually run which
 

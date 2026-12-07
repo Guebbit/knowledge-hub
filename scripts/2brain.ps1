@@ -24,14 +24,16 @@
 #   .\scripts\2brain.ps1 wiki   C:\path\to\repo
 #   .\scripts\2brain.ps1 arch   C:\path\to\repo                    # architecture pages + Mermaid diagrams
 #   .\scripts\2brain.ps1 query  C:\path\to\repo "how do I run tests?"
-#   .\scripts\2brain.ps1 all    C:\path\to\repo                    # every layer: graph + wiki + arch
+#   .\scripts\2brain.ps1 all    C:\path\to\repo                    # every layer: graph + wiki + arch + map
+#   .\scripts\2brain.ps1 all    C:\path\to\repo --no-map           # every layer except the visual map
+#   .\scripts\2brain.ps1 map    C:\path\to\repo                    # visual map only (Floorplan, pinned)
 #   .\scripts\2brain.ps1        C:\path\to\repo                    # shorthand for `all`
 #
 # -q / --quick is recognised only as the first argument — that's what switches
 # into note mode. Anything else goes to repo mode, where a bare `2brain <repo>`
-# runs all three layers in order. Its graph step is incremental whenever
-# graphify output already exists, so re-running is cheap; --force-all rebuilds
-# every layer from scratch.
+# runs all three layers in order, then builds the visual map (--no-map skips it).
+# Its graph step is incremental whenever graphify output already exists, so
+# re-running is cheap; --force-all rebuilds every layer from scratch.
 #
 # Wiki and arch pages are mirrored into vault/Projects/<repo-name>/Generated/
 # automatically whenever a vault is found at VAULT_PATH. Set REPO_MIRROR_VAULT=0
@@ -45,6 +47,71 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root      = Split-Path -Parent $ScriptDir
 $Compose   = Join-Path $Root 'docker-compose.windows.yml'
+
+# ── .env loading ────────────────────────────────────────────────────────────────
+# Same rule as 2brain.sh: the caller's environment wins, .env only fills what is unset.
+# Windows has no "set but empty" environment variable, so empty counts as unset here.
+
+<#
+.SYNOPSIS
+Parses KEY=VALUE lines into an ordered hashtable.
+.DESCRIPTION
+Skips blank lines and # comments, accepts an optional `export ` prefix,
+strips one pair of matching quotes, drops ` #` inline comments from unquoted values.
+#>
+function ConvertFrom-DotEnv {
+    param([string[]]$Lines)
+    $parsed = [ordered]@{}
+    foreach ($line in $Lines) {
+        $m = [regex]::Match($line, '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$')
+        if (-not $m.Success) { continue }
+        $value = $m.Groups[2].Value
+        $quoted = [regex]::Match($value, '^(["''])(.*)\1')
+        if ($quoted.Success) { $value = $quoted.Groups[2].Value }
+        else { $value = ($value -replace '\s+#.*$', '') }
+        $parsed[$m.Groups[1].Value] = $value
+    }
+    return $parsed
+}
+
+<#
+.SYNOPSIS
+Sets each pair as a process variable unless the caller already set it. Returns the names it set.
+#>
+function Set-MissingEnvironment {
+    param($Pairs)
+    $set = @()
+    foreach ($key in $Pairs.Keys) {
+        if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($key))) {
+            [Environment]::SetEnvironmentVariable($key, $Pairs[$key])
+            $set += $key
+        }
+    }
+    return $set
+}
+
+# Load .env (if present) before anything reads CONTAINER_ENGINE or compose interpolation.
+$envFile = Join-Path $Root '.env'
+if (Test-Path -LiteralPath $envFile) {
+    $null = Set-MissingEnvironment (ConvertFrom-DotEnv (Get-Content -LiteralPath $envFile))
+}
+
+# Names handed to the container with `-e NAME` (value taken from this process).
+# Why: compose `env_file` reads the .env FILE, so a shell override would never reach
+# the container. `-e NAME` takes the value from the process environment, which now holds
+# caller-over-.env, and wins over env_file. Covers any PRESET_* you add, no compose edit.
+$forwardPattern = '^(PRESET_|REPO_|DEFAULT_PRESET$)'
+$forwardEnv = @()
+foreach ($item in Get-ChildItem Env:) {
+    if ($item.Name -match $forwardPattern -and $item.Name -ne 'REPO_HOST_PATH') {
+        $forwardEnv += @('-e', $item.Name)
+    }
+}
+# ────────────────────────────────────────────────────────────────────────────────
+
+# No terminal on our stdin (pipe, CI) -> -T stops compose allocating a pty nobody
+# types into, which would hang any prompt. REPO_NONINTERACTIVE=1 covers the rest.
+$ttyFlags = if ([Console]::IsInputRedirected) { @('-T') } else { @() }
 
 # ── --version / -v ──────────────────────────────────────────────────────────────
 if ($args -contains '--version' -or $args -contains '-v') {
@@ -109,7 +176,8 @@ if ($args.Count -gt 0 -and ($args[0] -eq '-q' -or $args[0] -eq '--quick')) {
     }
 
     # --no-deps: don't auto-start ollama (cloud preset in use on this machine).
-    & docker compose -f $Compose run --rm --no-deps `
+    & docker compose -f $Compose run --rm --no-deps @ttyFlags `
+        @forwardEnv `
         @extraVolumes `
         scripts `
         python -u /scripts/main.py @outArgs
@@ -140,10 +208,11 @@ foreach ($arg in $args) {
     $index++
 }
 
-# No directory argument (e.g. bare `2brain` or `2brain wiki --dry-run`) -> current dir.
+# No directory argument (e.g. bare `2brain` or `2brain wiki --plan`) -> current dir.
 if (-not $repoPath) {
     $repoPath = (Resolve-Path -LiteralPath '.').Path
 }
+
 if (-not (Test-Path -LiteralPath $repoPath -PathType Container)) {
     Write-Error "not a directory: $repoPath"
     exit 1
@@ -155,35 +224,17 @@ if (-not (Test-Path -LiteralPath $repoPath -PathType Container)) {
 #   docker compose -f docker-compose.windows.yml up -d ollama
 #
 # docker compose run resolves the host path; Docker Desktop maps Windows paths itself.
-# `map` runs third-party code (Floorplan), so it gets its own two-step path:
-#   1. map-fetch: the ONLY container with network. Fetches the pinned commit into a
-#      per-user cache folder, outside the repo.
-#   2. map-run:   NO network (network_mode: none). The repo is read-only except
-#      .2brain/map and the checkout is read-only, so Floorplan can neither phone
-#      home nor rewrite its own code.
-# Both services are bare: no vault, models, credentials or API keys.
-# REPO_HOST_PATH lets step 2 print a file:// URL that opens on the host.
-if ($outArgs[0] -eq 'map') {
-    $mapDir = Join-Path $repoPath '.2brain/map'
-    $cache = Join-Path $env:LOCALAPPDATA '2brain/floorplan'
-    New-Item -ItemType Directory -Force -Path $mapDir, $cache | Out-Null
-    & docker compose -f $Compose run --rm --no-deps `
-        -v "${cache}:/floorplan:rw" `
-        map-fetch `
-        python -u /scripts/repo.py map-fetch
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & docker compose -f $Compose run --rm --no-deps `
-        -v "${repoPath}:/target-repo:ro" `
-        -v "${mapDir}:/target-repo/.2brain/map:rw" `
-        -v "${cache}:/floorplan:ro" `
-        -e "REPO_HOST_PATH=${repoPath}" `
-        map-run `
-        python -u /scripts/repo.py @outArgs
-    exit $LASTEXITCODE
-}
-
-& docker compose -f $Compose run --rm --no-deps `
+# Every subcommand runs in the one scripts container.
+#   - $cache: per-user cache for pinned third-party downloads (Floorplan, Mermaid),
+#     fetched at run time, outside every repo; mounted at /floorplan.
+#   - REPO_HOST_PATH lets the map print a file:// URL that opens on the host.
+$cache = Join-Path $env:LOCALAPPDATA '2brain/floorplan'
+New-Item -ItemType Directory -Force -Path $cache | Out-Null
+& docker compose -f $Compose run --rm --no-deps @ttyFlags `
     -v "${repoPath}:/target-repo:rw" `
+    -v "${cache}:/floorplan:rw" `
+    @forwardEnv `
+    -e "REPO_HOST_PATH=${repoPath}" `
     scripts `
     python -u /scripts/repo.py @outArgs
 

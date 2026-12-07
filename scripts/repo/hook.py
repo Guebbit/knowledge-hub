@@ -8,11 +8,11 @@ It never blocks or alters a commit, and never overwrites a hook it did not write
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 from repo import git
 from repo.state import STALE_EXCLUDES, STATE_FILE_SUBPATH, resolve_threshold
+from shared.cli import can_prompt
 from shared.utils import UserError
 
 # Set to 0 to stop the end-of-run prompt in offer_hook from ever asking.
@@ -236,7 +236,7 @@ def offer_hook(repo_path: str) -> None:
     if path.exists():
         return  # action == "write" and it exists ⇒ it's already ours
 
-    if not sys.stdin.isatty():
+    if not can_prompt():
         print("Hook     : install a post-commit staleness warning with '2brain hook .'")
         return
 

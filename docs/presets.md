@@ -68,7 +68,7 @@ credit. `copilot-cli` and `claude-code` are these.
 | `ollama` | API (local) | none — runs on your machine | `qwen3:8b`, `qwen2.5:3b` | Default fallback. Free but needs the Ollama container (and ideally a GPU). |
 | `openai` | API (cloud) | `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) | `gpt-4o`, `gpt-4o-mini` | Metered. `OPENAI_BASE_URL` also targets Azure / any OpenAI-compatible server. |
 | `anthropic` | API (cloud) | `ANTHROPIC_API_KEY` | `claude-3-5-sonnet-...` | Metered. Direct Anthropic API. |
-| `claude-code` | **CLI** | your active Claude Code login (no token env var) | whatever your CLI allows | Spawns the `claude` CLI. No API billing; uses your Claude subscription. |
+| `claude-code` | **CLI** | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) | whatever your CLI allows | Spawns the `claude` CLI. No API billing; uses your Claude subscription. |
 | `copilot-cli` | **CLI** | `COPILOT_GITHUB_TOKEN` (fine-grained PAT, "Copilot Requests" scope) | `auto`, or a specific Copilot model | Spawns the `copilot` CLI. Draws on your Copilot plan's request allowance, no paid API credit. |
 
 ---
@@ -82,10 +82,10 @@ hardened of the two:
 | | `claude-code` | `copilot-cli` |
 |---|---|---|
 | Runs | `claude -p …` | `copilot -p …` |
-| Auth | whatever Claude Code login is active on the machine | token from `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` — must be a **fine-grained** PAT with "Copilot Requests"; classic `ghp_` tokens rejected |
+| Auth | `CLAUDE_CODE_OAUTH_TOKEN`, a long-lived token from `claude setup-token` — not the host's `~/.claude` login, which the host CLI rotates mid-run | token from `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` — must be a **fine-grained** PAT with "Copilot Requests"; classic `ghp_` tokens rejected |
 | Output parsing | `--output-format json` → read `result` | `--silent --no-color`, then strip ANSI escapes |
 | Sandboxing | none | tools disabled (`--available-tools none`), `--disable-builtin-mcps`, `--no-custom-instructions`, runs in a temp cwd so it can't scan the target repo |
-| Auth-failure behaviour | dies | detects auth errors and falls back to local Ollama |
+| Auth-failure behaviour | no token → falls back to local Ollama before the run; a rejected token mid-run dies with the CLI's own error | detects auth errors and falls back to local Ollama |
 
 Why the extra hardening on `copilot-cli`? Because `2brain`'s repo-intelligence
 layers feed **untrusted repository content** into prompts, so that adapter forces a hermetic, text-only
@@ -109,11 +109,12 @@ Not every layer can use every provider. The CLI providers only back the
 | `2brain -q "…"` | ✅ | ✅ | Goes through `call_llm`. |
 | `2brain wiki` | ✅ | ✅ | Goes through `call_llm`. |
 | `2brain query` | ✅ | ✅ | Goes through `call_llm`. |
-| `2brain graph` | ✅ | ❌ | Drives **graphify**, which calls provider APIs directly — no CLI backend. |
+| `2brain graph` | ✅ | `claude-code` ✅, `copilot-cli` ❌ | Drives **graphify**, which has a `claude-cli` backend but none for Copilot. |
 | `2brain arch` | ✅ | ❌ | Drives **CodeBoarding**, which accepts only `openai` / `anthropic` / `ollama`. |
 
 `graphify` and `CodeBoarding` are third-party libraries that never touch
-knowledge-hub's `call_llm` path, so they can't be pointed at a CLI provider.
+knowledge-hub's `call_llm` path. graphify ships a `claude-cli` backend, so
+`claude-code` works for `graph`; CodeBoarding has no CLI backend at all.
 
 ---
 

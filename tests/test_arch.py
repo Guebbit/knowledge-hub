@@ -162,3 +162,13 @@ class TestRequiresFullAnalysis:
     def test_false_when_flag_is_false(self):
         output = '{\n  "mode": "incremental",\n  "requiresFullAnalysis": false\n}\n'
         assert arch._requires_full_analysis(output) is False
+
+
+class TestPlanRejectsUnsupportedProviders:
+    """A plan must fail on a provider the real run would reject, not promise a run."""
+
+    def test_claude_code_is_rejected_in_plan_mode(self, tmp_path):
+        from shared.providers import LlmTarget
+
+        with pytest.raises(ValueError, match="claude-code"):
+            arch.generate(str(tmp_path), LlmTarget("claude-code", "claude-sonnet-5-5"), plan_only=True)
