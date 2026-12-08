@@ -387,7 +387,7 @@ All config lives in `.env` (copied from `.env-example`). Never edit `docker-comp
 | `ANTHROPIC_API_KEY` | — | Required for any preset using the `anthropic` provider |
 | `OPENAI_API_KEY` | — | Required for any `openai` preset (also works with a GitHub Models PAT) |
 | `OPENAI_BASE_URL` | — | Override the OpenAI endpoint (e.g. GitHub Models / Azure) |
-| `COPILOT_GITHUB_TOKEN` | — | Required for any `copilot-cli` preset — a fine-grained PAT (`github_pat_...`) with the account-level "Copilot Requests" permission |
+| `COPILOT_GITHUB_TOKEN` | — | Required for any `copilot-cli` preset — your `gh auth token`, or a fine-grained PAT with "Copilot Requests" ([tokens](tokens.md)) |
 | `OLLAMA_PORT` | `11434` | Port Ollama listens on |
 | `WHISPER_MODEL` | `base` | Whisper size: `tiny` `base` `small` `medium` `large-v3` |
 | `OLLAMA_KEEP_ALIVE` | `5m` | How long a model stays loaded in VRAM when idle |
@@ -415,8 +415,8 @@ PRESET_DEEP=openai:gpt-4o
 - `claude-code:<model>` shells out to the `claude` CLI and uses your Claude subscription.
   Run `claude setup-token` once on the host and set `CLAUDE_CODE_OAUTH_TOKEN` in `.env`.
 - `copilot-cli:<model>` shells out to the `copilot` CLI and uses your GitHub Copilot
-  subscription. Set `COPILOT_GITHUB_TOKEN` to a fine-grained PAT with the "Copilot
-  Requests" permission. Use `auto` to let Copilot pick the model. Each call spends
+  subscription. Set `COPILOT_GITHUB_TOKEN` to your `gh auth token` or a fine-grained
+  PAT with "Copilot Requests" ([tokens](tokens.md)). Use `auto` to let Copilot pick the model. Each call spends
   from the Copilot plan's request allowance (premium requests for premium models),
   so it is not literally free — but consumes no paid API credit.
 

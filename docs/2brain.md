@@ -513,7 +513,7 @@ Generated outputs by selection:
 | `REPO_PRESET_GRAPH` | `smart` | Preset used for graphify extraction (`2brain graph`) |
 | `REPO_PRESET_WIKI` | falls back to `REPO_PRESET_GRAPH` | Preset used for wiki page generation (`2brain wiki`) |
 | `REPO_PRESET_ARCH` | falls back to `REPO_PRESET_WIKI` → `REPO_PRESET_GRAPH` | Preset used for the architecture layer (`2brain arch`); ollama/openai/anthropic only |
-| `COPILOT_GITHUB_TOKEN` | — | Token for a `copilot-cli` preset (fine-grained PAT with the "Copilot Requests" permission); see [docs/2brain-quick.md](2brain-quick.md#configuration-reference) |
+| `COPILOT_GITHUB_TOKEN` | — | Token for a `copilot-cli` preset (`gh auth token` or a fine-grained PAT with "Copilot Requests"); see [docs/tokens.md](tokens.md) |
 | `REPO_AI_TARGET` | — | Optional default AI target (`claude`, `copilot`, `cursor`, `neutral`) |
 | `REPO_STALE_THRESHOLD` | `5` | Files-changed threshold for stale warnings (`0` disables warning mode) |
 | `REPO_WIKI_AUTO` | — | Set to `1` before `2brain hook` to auto-refresh the wiki after each commit |

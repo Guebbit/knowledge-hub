@@ -68,8 +68,8 @@ credit. `copilot-cli` and `claude-code` are these.
 | `ollama` | API (local) | none — runs on your machine | `qwen3:8b`, `qwen2.5:3b` | Default fallback. Free but needs the Ollama container (and ideally a GPU). |
 | `openai` | API (cloud) | `OPENAI_API_KEY` (+ optional `OPENAI_BASE_URL`) | `gpt-4o`, `gpt-4o-mini` | Metered. `OPENAI_BASE_URL` also targets Azure / any OpenAI-compatible server. |
 | `anthropic` | API (cloud) | `ANTHROPIC_API_KEY` | `claude-3-5-sonnet-...` | Metered. Direct Anthropic API. |
-| `claude-code` | **CLI** | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) | whatever your CLI allows | Spawns the `claude` CLI. No API billing; uses your Claude subscription. |
-| `copilot-cli` | **CLI** | `COPILOT_GITHUB_TOKEN` (fine-grained PAT, "Copilot Requests" scope) | `auto`, or a specific Copilot model | Spawns the `copilot` CLI. Draws on your Copilot plan's request allowance, no paid API credit. |
+| `claude-code` | **CLI** | `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`, see [tokens](tokens.md)) | whatever your CLI allows | Spawns the `claude` CLI. No API billing; uses your Claude subscription. |
+| `copilot-cli` | **CLI** | `COPILOT_GITHUB_TOKEN` (`gh auth token` or a fine-grained PAT, see [tokens](tokens.md)) | `auto`, or a specific Copilot model | Spawns the `copilot` CLI. Draws on your Copilot plan's request allowance, no paid API credit. |
 
 ---
 
@@ -82,7 +82,7 @@ hardened of the two:
 | | `claude-code` | `copilot-cli` |
 |---|---|---|
 | Runs | `claude -p …` | `copilot -p …` |
-| Auth | `CLAUDE_CODE_OAUTH_TOKEN`, a long-lived token from `claude setup-token` — not the host's `~/.claude` login, which the host CLI rotates mid-run | token from `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` — must be a **fine-grained** PAT with "Copilot Requests"; classic `ghp_` tokens rejected |
+| Auth | `CLAUDE_CODE_OAUTH_TOKEN`, a long-lived token from `claude setup-token` — not the host's `~/.claude` login, which the host CLI rotates mid-run | token from `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN` — your `gh` login token or a **fine-grained** PAT with "Copilot Requests"; classic `ghp_` tokens rejected ([tokens](tokens.md)) |
 | Output parsing | `--output-format json` → read `result` | `--silent --no-color`, then strip ANSI escapes |
 | Sandboxing | none | tools disabled (`--available-tools none`), `--disable-builtin-mcps`, `--no-custom-instructions`, runs in a temp cwd so it can't scan the target repo |
 | Auth-failure behaviour | no token → falls back to local Ollama before the run; a rejected token mid-run dies with the CLI's own error | detects auth errors and falls back to local Ollama |

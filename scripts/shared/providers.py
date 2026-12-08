@@ -49,9 +49,9 @@ class MissingCredential(LlmError):
     """The target's provider has no usable credential. Carries the user-facing reason."""
 
 
-# Token env vars the Copilot CLI reads, in the order it checks them. A fine-grained
-# PAT (github_pat_...) with the account-level "Copilot Requests" permission is
-# required — classic ghp_ tokens are NOT accepted.
+# Token env vars the Copilot CLI reads, in the order it checks them. The `gh`
+# login token (gho_...) or a fine-grained PAT with "Copilot Requests" works —
+# classic ghp_ tokens are NOT accepted. Setup: docs/tokens.md.
 _COPILOT_TOKEN_ENV_KEYS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 
 # Why each credentialed provider can't run, keyed by provider. The check is the
@@ -71,9 +71,9 @@ _CREDENTIAL_HELP: dict[str, str] = {
         "Note: GitHub Models is retired and GitHub Copilot is not an OpenAI-compatible API."
     ),
     "copilot-cli": (
-        "No Copilot token found — set COPILOT_GITHUB_TOKEN in .env to a "
-        "fine-grained PAT (github_pat_...) with the account-level "
-        '"Copilot Requests" permission. Classic ghp_ tokens are not accepted.'
+        "No Copilot token found — set COPILOT_GITHUB_TOKEN in .env to the output of "
+        "`gh auth token`, or to a fine-grained PAT with the \"Copilot Requests\" "
+        "permission. Classic ghp_ tokens are not accepted. See docs/tokens.md."
     ),
     "claude-code": (
         "CLAUDE_CODE_OAUTH_TOKEN not set — run `claude setup-token` on the host "

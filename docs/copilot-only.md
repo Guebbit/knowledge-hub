@@ -59,12 +59,9 @@ libraries that never touch that path.
 
 ### 1. Create the token the CLI needs
 
-The `copilot` CLI authenticates with a **fine-grained** personal access token
-(`github_pat_...`) that has the account-level **"Copilot Requests"** permission.
-Classic `ghp_...` tokens are **rejected**.
-
-- Create it at <https://github.com/settings/personal-access-tokens>.
-- Grant the account permission **"Copilot Requests"**.
+Either reuse your `gh` login (`gh auth token`) or create a **fine-grained** PAT
+with the **"Copilot Requests"** permission. Classic `ghp_...` tokens are **rejected**.
+Step by step: [tokens.md](tokens.md#copilot-token).
 
 ### 2. Configure `.env`
 
@@ -75,7 +72,7 @@ PRESET_COPILOT=copilot-cli:auto      # "auto" lets Copilot pick the model
 REPO_PRESET_WIKI=copilot             # 2brain wiki + query use Copilot too
 
 # The only credential this setup needs:
-COPILOT_GITHUB_TOKEN=github_pat_...   # fine-grained PAT, "Copilot Requests" scope
+COPILOT_GITHUB_TOKEN=github_pat_...   # or $(gh auth token) — see tokens.md
 COPILOT_CLI_TIMEOUT=600               # seconds before `copilot -p` times out
 
 # Generated bridge files target Copilot:
