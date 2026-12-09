@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-09T11:15:11.189590+00:00",
-  "head": "bd5a926f29dcb1488291998f63620d27c7dba8f6",
+  "generated_at": "2026-12-09T12:01:29.044927+00:00",
+  "head": "b87b716bdf7ef7eb561120d05f0993aaee646cda",
   "threshold": 5,
   "layers": {
     "execution": {
@@ -15,10 +15,10 @@
     },
     "index": {
       "artifact": ".2brain/repo-index.json",
-      "revision": "efd266b39f06414745a6f95337b770c4c573b1b8a76c6c6c06f7397cf397e9dc",
+      "revision": "ff83d78d531d336e480df3974db6f140b9cef47cc5a35031196bf87960df263c",
       "chunk_count": 1236,
       "artifact_count": 107,
-      "artifact_digest": "977c9fb74dd904a288f11d3742158240cb425570ef3d0bcaf21e64c8dc98352f"
+      "artifact_digest": "1251d93a18d5ee122ae687940b6e2382c5fa0e1a66f24393d31e3ea8a7f05962"
     },
     "context": {
       "artifact": ".2brain/REPO_CONTEXT.md",
@@ -26,7 +26,7 @@
       "ai_target": "claude",
       "provider": "claude-code",
       "model": "claude-sonnet-5-5",
-      "mode": "reindex"
+      "mode": "update"
     },
     "arch": {
       "file_count": 93,

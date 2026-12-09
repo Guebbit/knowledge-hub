@@ -1,16 +1,16 @@
 # Graph Report - target-repo  (2026-12-09)
 
 ## Corpus Check
-- 95 files · ~230,692 words
+- 95 files · ~231,100 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 2627 nodes · 4263 edges · 353 communities (122 shown, 231 thin omitted)
-- Extraction: 89% EXTRACTED · 11% INFERRED · 0% AMBIGUOUS · INFERRED: 451 edges (avg confidence: 0.68)
+- 2645 nodes · 4300 edges · 360 communities (126 shown, 234 thin omitted)
+- Extraction: 89% EXTRACTED · 11% INFERRED · 0% AMBIGUOUS · INFERRED: 455 edges (avg confidence: 0.68)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `bd5a926f`
+- Built from commit: `b87b716b`
 - Run `2brain check /target-repo` to check if the graph is stale.
 - Run `2brain /target-repo` after code changes.
 
@@ -363,9 +363,16 @@
 - test_html_view.py
 - 7. Architecture layer (CodeBoarding) on a big repo
 - conftest.py
+- check_structure
+- TestContextWindow
+- TestStateLayerRefresh
+- find
+- TestEstimatedDuration
+- TestPin
+- TestPinnedScripts
 
 ## God Nodes (most connected - your core abstractions)
-1. `LlmTarget` - 118 edges
+1. `LlmTarget` - 122 edges
 2. `UserError` - 57 edges
 3. `FakeLlm` - 40 edges
 4. `Graph` - 33 edges
@@ -412,7 +419,7 @@
 - **2brain CLI Query Interface** — docs_tour_query_cmd, docs_tour_structure_cmd, docs_tour_check_cmd [EXTRACTED 0.90]
 - **2brain Documentation Artifacts** — docs_tour_wiki, docs_tour_module_notes, docs_tour_arch_pages, docs_tour_repo_context, docs_tour_execution_md [EXTRACTED 0.90]
 
-## Communities (353 total, 231 thin omitted)
+## Communities (360 total, 234 thin omitted)
 
 ### Community 0 - "Module Tier Generation"
 Cohesion: 0.06
@@ -424,7 +431,7 @@ Nodes (61): Counter, _append_block(), _append_trailing_block(), _artifact_digest
 
 ### Community 2 - "Architecture Layer Generation"
 Cohesion: 0.06
-Nodes (54): arch_dir(), ArchSummary, _clean_page(), _codeboarding_dir(), _codeboarding_python(), _context_window(), _count_candidate_files(), _estimated_seconds() (+46 more)
+Nodes (60): _announce_vanished(), arch_dir(), ArchSummary, _clean_page(), _codeboarding_dir(), _codeboarding_python(), _context_window(), _count_candidate_files() (+52 more)
 
 ### Community 3 - "Floorplan Map Execution"
 Cohesion: 0.07
@@ -439,8 +446,8 @@ Cohesion: 0.07
 Nodes (22): FakeLlm, _gen_modules(), _generate(), _make_repo(), Path, Characterization tests for llm_wiki.generate and modules.generate.  These pin wh, The page hash is the only input. No git baseline exists in these tests at all, The rendered neighbour block is hashed too: a changed relationship refreshes (+14 more)
 
 ### Community 6 - "LLM Wiki Page Generation"
-Cohesion: 0.05
-Nodes (72): _apply_cheap_states(), _carry_page(), classify_page(), _context_hash(), count_states(), _documentable_candidates(), documentable_files(), generate() (+64 more)
+Cohesion: 0.10
+Nodes (29): CI Pipeline (ruff + pytest), CI Pipeline (ruff + pytest), classify_page(), _context_hash(), _generate_page(), _hash_bytes(), page_frontmatter(), _pages_by_hash() (+21 more)
 
 ### Community 7 - "Editor Bridge Injection"
 Cohesion: 0.09
@@ -448,23 +455,23 @@ Nodes (42): Pattern, _claude_inline(), _copilot_inline(), _cursor_rule(), _fresh
 
 ### Community 8 - "Layer Command Orchestration"
 Cohesion: 0.07
-Nodes (38): _cmd_all(), _announce_layer(), _arch_timing_record(), _layer_errors(), LayerTargets, _map_status(), _mirror_to_vault(), _mirror_wiki() (+30 more)
+Nodes (40): _cmd_all(), _announce_layer(), _arch_timing_record(), _layer_errors(), LayerTargets, _map_status(), _mirror_to_vault(), _mirror_wiki() (+32 more)
 
 ### Community 9 - "Unique Name Enforcement"
 Cohesion: 0.10
 Nodes (28): colliding_names(), enforce_unique_names(), _free_name(), name_key(), Any, Unique component names for CodeBoarding's analysis tree (2brain patch).  Install, Make every component name unique across the whole tree, in place.      Returns t, Collision key: CodeBoarding's ``sanitize()`` plus the renderer's casefold. (+20 more)
 
 ### Community 10 - "CLI State Tests"
-Cohesion: 0.06
-Nodes (19): _git_commit(), Path, Graph gating, state-file readers, layer building and git-status parsing (repo/gr, C1: build_layers no longer resolves HEAD itself — every artifact it     writes m, Init a git repo at `path` with one commit, returning its HEAD sha., C4: graphify's own report tells the reader to bypass 2brain (and,     without GR, EXECUTION.md is deterministic and free, so `2brain reindex` should not     need, Rename/copy keep the new path; the trailing old-path field is skipped. (+11 more)
+Cohesion: 0.08
+Nodes (17): _git_commit(), Path, Graph gating, state-file readers, layer building and git-status parsing (repo/gr, _baseline_head reads the pinned graph commit without read_state()'s chatter., C1: build_layers no longer resolves HEAD itself — every artifact it     writes m, Init a git repo at `path` with one commit, returning its HEAD sha., C4: graphify's own report tells the reader to bypass 2brain (and,     without GR, EXECUTION.md is deterministic and free, so `2brain reindex` should not     need (+9 more)
 
 ### Community 11 - "Graph Community Labeling"
 Cohesion: 0.06
 Nodes (56): community_ids(), _is_int_key(), labels_cover(), Enum, Path, Put graphify's community names onto every node of graph.json.  WHY: graphify kee, Write `data` as JSON to `path` through a temp file, so a crash never leaves half, Copy the sidecar's community names into graph.json, if the sidecar can be truste (+48 more)
 
 ### Community 12 - "Vault Note Generation"
-Cohesion: 0.10
-Nodes (46): NoReturn, build_frontmatter(), Build the YAML frontmatter block prepended to every Obsidian note., _build_parser(), _build_vault_index(), _dispatch(), _explore_subtopics(), _load_vault_titles() (+38 more)
+Cohesion: 0.06
+Nodes (83): NamedTuple, NoReturn, _build_extra(), build_frontmatter(), _build_vault_context(), digest_note(), digest_subtopic(), _generate() (+75 more)
 
 ### Community 13 - "Wrapper Script Tests"
 Cohesion: 0.08
@@ -475,8 +482,8 @@ Cohesion: 0.09
 Nodes (12): Path, Characterization tests for execution.py's line-based YAML readers and the Markdo, `- run: x` carries a list dash before the key, which the line pattern does not a, No YAML parser: `{ run: x }` flow mappings are not recognised as a run key., A step reusing an anchor has no `run:` line of its own, so it contributes nothin, _render(), TestQuickCommands, TestReadComposeServicesShapes (+4 more)
 
 ### Community 15 - "Architecture Layer Tests"
-Cohesion: 0.06
-Nodes (15): _codeboarding_dir(), Path, Tests for the architecture layer's incremental-baseline detection.  CodeBoarding, 6.4: a terse progress line needs a step marker to count — CodeBoarding's     own, CodeBoarding can abort an incremental run (e.g. an engine-version-incompatible, A plan must fail on a provider the real run would reject, not promise a run., A run killed mid-pipeline: analysis.json exists, fingerprint.json doesn't., `_provider_env` must tell CodeBoarding the window the server really runs.      C (+7 more)
+Cohesion: 0.08
+Nodes (17): _codeboarding_dir(), Path, Tests for the architecture layer's incremental-baseline detection.  CodeBoarding, 6.4: a terse progress line needs a step marker to count — CodeBoarding's     own, CodeBoarding can abort an incremental run (e.g. an engine-version-incompatible, A plan must fail on a provider the real run would reject, not promise a run., A finished arch run: analysis.json plus a fingerprint listing `analysed`., Incremental mode keeps descriptions naming deleted files, so a deletion must go (+9 more)
 
 ### Community 16 - "Graph Map Tests"
 Cohesion: 0.10
@@ -487,40 +494,40 @@ Cohesion: 0.12
 Nodes (11): _git(), _init_husky_repo(), _init_repo(), CompletedProcess, Path, The post-commit staleness hook: where it installs, and that it never clobbers a, A minimal, realistic Husky v9 layout: core.hooksPath=.husky/_, with _/h present., TestHookBodyIsPosix (+3 more)
 
 ### Community 18 - "Wiki Page Validation"
-Cohesion: 0.07
-Nodes (44): _generate_page(), PageResult, A generated page body, the target that answered, and how validation went., Ask the LLM for one wiki page, then validate it and ask for corrections.      Va, What `_write_pages` produced: pages, the last target, and validation tallies., Generate and write each page that needs the LLM.      Each page is written with, _write_pages(), WriteOutcome (+36 more)
+Cohesion: 0.10
+Nodes (24): check_empty_sections(), check_relationships(), CheckKind, _closest(), _is_known_path(), _mentioned_paths(), Enum, Validate a generated wiki page against what we already know, by name.  WHY: smal (+16 more)
 
 ### Community 19 - "Execution Knowledge Tests"
 Cohesion: 0.07
 Nodes (12): _git_repo(), EXECUTION.md's container-runtime extraction: compose files and required env., Init a real git repo at `path`, write `files` (any .gitignore among them takes e, TestDiscoverComposeFiles, TestGenerateIncludesContainerRuntime, TestQuickCommandsPriority, TestReadComposeFiles, TestReadComposeServices (+4 more)
 
 ### Community 21 - "Run State Management"
-Cohesion: 0.07
-Nodes (31): _cmd_check(), build_layers(), _layer_records(), _print_build_report(), Rebuild the shared tail for a layer that does not touch the graph (wiki, arch)., Rebuild the shared tail and advance the baseline to `head`.      Only the graph, Run the graph layer: graphify + execution + memory + index + AI injection., Print one line per artifact the build wrote, plus why injection was skipped when (+23 more)
+Cohesion: 0.09
+Nodes (25): build_layers(), _layer_records(), _print_build_report(), Rebuild the shared tail for a layer that does not touch the graph (wiki, arch)., Rebuild the shared tail and advance the baseline to `head`.      Only the graph, Run the graph layer: graphify + execution + memory + index + AI injection., Print one line per artifact the build wrote, plus why injection was skipped when, The per-layer record written into the state file for this build. (+17 more)
 
 ### Community 22 - "Graph Structural Queries"
-Cohesion: 0.10
-Nodes (31): _boundary_edges(), _community_of(), _files_along(), find(), _match_score(), node_dict(), _norm(), path() (+23 more)
+Cohesion: 0.14
+Nodes (23): GraphEdge, A directed edge between two node ids, labelled with graphify's relation., _files_along(), _norm(), path(), PathStep, Structural queries over graphify's graph: overview, find, show, path.  WHY: text, Fewest-edge route from any source node to any goal node, edges taken either way; (+15 more)
 
 ### Community 23 - "Vault Note Building"
-Cohesion: 0.09
-Nodes (41): NamedTuple, _build_extra(), _build_vault_context(), digest_note(), digest_subtopic(), _generate(), generate_note(), generate_note_with_context() (+33 more)
+Cohesion: 0.12
+Nodes (19): _apply_cheap_states(), _carry_page(), count_states(), generate(), page_path_for(), PageCounts, PagePlan, Return the page path for a source file, relative to the llm-wiki dir.      The s (+11 more)
 
 ### Community 24 - "Weak Model Detection"
-Cohesion: 0.15
-Nodes (12): is_weak_model(), parse_param_billions(), Tell the user when a local model is too small for the wiki to be trusted.  WHY:, Billions of parameters named in `model`, or None when the name has no size., True for a local model whose named size is below `WEAK_MODEL_BELOW_BILLIONS`., The warning text for a weak local model, or None when there is nothing to say., weak_model_warning(), Tests for shared.model_size: reading a model's size from its name and warning wh (+4 more)
+Cohesion: 0.13
+Nodes (14): Print the weak-model warning, when `target` is a local model below the size floo, _warn_if_weak_model(), is_weak_model(), parse_param_billions(), Tell the user when a local model is too small for the wiki to be trusted.  WHY:, Billions of parameters named in `model`, or None when the name has no size., True for a local model whose named size is below `WEAK_MODEL_BELOW_BILLIONS`., The warning text for a weak local model, or None when there is nothing to say. (+6 more)
 
 ### Community 25 - "Validation Correction Tests"
-Cohesion: 0.14
-Nodes (15): _fixture_page(), one_file_repo(), _page_calls(), Path, Tests for repo.validate and the correction loop it drives in llm_wiki., A page that is valid for the one-file fixture graph (no neighbors to name)., Replies from a script, one per call; the last reply repeats., LLM calls that were about the page, not the overview. (+7 more)
+Cohesion: 0.16
+Nodes (14): _fixture_page(), one_file_repo(), _page_calls(), Path, Tests for repo.validate and the correction loop it drives in llm_wiki., A page that is valid for the one-file fixture graph (no neighbors to name)., Replies from a script, one per call; the last reply repeats., LLM calls that were about the page, not the overview. (+6 more)
 
 ### Community 26 - "Layer Build Pipeline"
 Cohesion: 0.10
 Nodes (28): _candidates(), existing_shortcuts(), _item(), Path, The start page: one HTML file in the repo root that links the human-read 2brain, Write the browser copies, then the start page that links them; return the page p, Write `<repo>/2BRAIN.html` listing what exists now; return its path., One link on the page: where it goes and what a person finds there. (+20 more)
 
 ### Community 27 - "Git Hook Installation"
-Cohesion: 0.16
-Nodes (24): _add_to_info_exclude(), _display_hook_path(), _git_common_dir(), hook_body(), _hook_decision(), _hook_excludes_block(), hook_is_ours(), hooks_target() (+16 more)
+Cohesion: 0.11
+Nodes (32): _add_to_info_exclude(), _display_hook_path(), _git_common_dir(), hook_body(), _hook_decision(), _hook_excludes_block(), hook_is_ours(), hooks_target() (+24 more)
 
 ### Community 28 - "Project Config & Tools"
 Cohesion: 0.39
@@ -531,20 +538,20 @@ Cohesion: 0.24
 Nodes (11): Path, File content readers.  read_source() is the only public function — it takes a Pa, Read a file and return its content as plain text., Transcribe audio/video to text using Whisper., Extract text from a PDF page by page., Strip HTML tags and return the readable text., _read_audio(), _read_html() (+3 more)
 
 ### Community 30 - "Structure Command Execution"
-Cohesion: 0.21
-Nodes (7): _check_structure_args(), Dispatch one `structure` action to its pure query., Raise a UserError when the action got the wrong number of arguments., Print a structural answer as JSON; the exit code is 1 when the answer is an erro, run_structure(), _structure_answer(), TestRunStructure
+Cohesion: 0.18
+Nodes (9): _check_structure_args(), _load_structure_graph(), The typed graph for a repo, or a UserError saying how to build it., Dispatch one `structure` action to its pure query., Raise a UserError when the action got the wrong number of arguments., Print a structural answer as JSON; the exit code is 1 when the answer is an erro, run_structure(), _structure_answer() (+1 more)
 
 ### Community 31 - "Editor Injection Tests"
 Cohesion: 0.08
 Nodes (10): Editor-bridge injection: freshness wording, routing rules, GRAPH_REPORT inlining, Editor-injected assistants only use `2brain structure` if REPO_CONTEXT.md names, C5: Claude Code follows @-imports (REPO_CONTEXT.md already has the routing     r, C2: a HEAD comparison always fires once the artifacts are committed (that     co, 3.1: god nodes and hyperedges are worth a reader's attention even though     GRA, TestClaudeVsCopilotRouting, TestFreshnessNote, TestGraphReportHighlights (+2 more)
 
 ### Community 32 - "Command Dispatch & Target"
-Cohesion: 0.06
-Nodes (43): _announce_run(), _announce_target(), _cmd_arch(), _cmd_graph(), _cmd_hook(), _cmd_map(), _cmd_reindex(), _cmd_remember() (+35 more)
+Cohesion: 0.05
+Nodes (51): _announce_run(), _announce_target(), _cmd_arch(), _cmd_check(), _cmd_graph(), _cmd_hook(), _cmd_map(), _cmd_reindex() (+43 more)
 
 ### Community 33 - "Path Scope Filtering"
 Cohesion: 0.13
-Nodes (20): _clean(), load(), _pattern_factory(), _prompt_patterns(), Path, Path scope for 2brain — which files the pipeline is allowed to document.  Backed, Return the gitignore pattern factory this pathspec version prefers.      pathspe, Drop comments and blank lines from one section's raw lines. (+12 more)
+Nodes (22): _clean(), load(), _pattern_factory(), _prompt_patterns(), Path, Path scope for 2brain — which files the pipeline is allowed to document.  Backed, Return the gitignore pattern factory this pathspec version prefers.      pathspe, Drop comments and blank lines from one section's raw lines. (+14 more)
 
 ### Community 34 - "Page Structure Checking"
 Cohesion: 0.05
@@ -555,8 +562,8 @@ Cohesion: 0.09
 Nodes (7): Tests for the .2brainignore scope filter., A stray pattern above the headers must not silently become an include., Regression: --exclude alone used to wipe the include list off disk., No file, no tty: proceed permissively and leave no file behind, so a         lat, TestMatches, TestResolve, TestRoundTrip
 
 ### Community 36 - "Graph Data Parsing"
-Cohesion: 0.16
-Nodes (10): check_structure(), check_symbols(), Title, required sections, no preamble, no whole-page code fence., Dotted names from the backticked spans of a section that look like code symbols., Every symbol named in `## Key elements` must appear in the file content., _symbol_names(), _page(), TestFormatting (+2 more)
+Cohesion: 0.31
+Nodes (5): check_symbols(), Every symbol named in `## Key elements` must appear in the file content., _page(), TestFormatting, TestSymbols
 
 ### Community 37 - "File Signature Tests"
 Cohesion: 0.18
@@ -583,8 +590,8 @@ Cohesion: 0.12
 Nodes (8): REPO_NONINTERACTIVE makes every prompt behave exactly like "no terminal"., A stdin that claims to be a terminal, and an input() that must never be reached, reindex and remember never run graphify, so they must not move the graph baselin, real_terminal(), TestBaselineStaysPinnedWithoutGraphify, TestDecideCanPrompt, TestEofOnTheAiTargetPrompt, TestEveryPromptSiteHonoursTheSwitch
 
 ### Community 43 - "LLM Provider Adapters"
-Cohesion: 0.15
-Nodes (23): _call_anthropic(), _call_claude_code(), _call_copilot_cli(), _call_ollama(), _call_openai(), _claude_failure_detail(), credential_problem(), LlmError (+15 more)
+Cohesion: 0.12
+Nodes (27): _call_anthropic(), _call_claude_code(), _call_copilot_cli(), _call_ollama(), _call_openai(), _claude_failure_detail(), credential_problem(), _fallback_target() (+19 more)
 
 ### Community 44 - "Semantic Query Tests"
 Cohesion: 0.11
@@ -615,12 +622,12 @@ Cohesion: 0.23
 Nodes (7): _fake_claude_run(), Provider dispatch: the target travels with each call, and a missing credential f, Replaces the `claude` subprocess with a fixed result., test_claude_failure_reports_the_json_result_not_just_stderr(), test_claude_failure_with_non_json_stdout_keeps_the_raw_text(), test_claude_is_error_with_exit_zero_still_fails(), test_claude_success_returns_the_result()
 
 ### Community 55 - "Graph Path Finding"
-Cohesion: 0.27
-Nodes (10): GraphEdge, A directed edge between two node ids, labelled with graphify's relation., PathStep, Fewest-edge route from any source node to any goal node, edges taken either way;, Rebuild the route to `end` from the BFS parent map, first step first., One node on a path, and the edge that was followed to reach it (None for the fir, Node id → [(neighbour id, edge)], each edge listed from both ends., shortest_path() (+2 more)
+Cohesion: 0.16
+Nodes (15): _build_adjacency(), _documentable_candidates(), documentable_files(), is_documentable(), load_graph(), prune_legacy_vault_mirror(), Path, (file paths, node id → file path) from the graph's node list.      Edges referen (+7 more)
 
 ### Community 56 - "Graph Query Tests"
 Cohesion: 0.16
-Nodes (8): parse_graph(), The typed graph from parsed graph.json., graph(), _node(), Tests for repo.graph_data parsing and repo.graph_query lookups on a hand-built g, `find asyncAction` must put the file asyncAction.ts above the interface IAsyncAc, TestFindRanksExactNamesFirst, TestParseGraph
+Nodes (14): Print and record what the wiki and module tiers did., _report_wiki(), What a wiki run did. Plan-only runs fill `planned`; real runs fill `written`/`re, What `_write_pages` produced: pages, the last target, and validation tallies., Generate and write each page that needs the LLM.      Each page is written with, WikiSummary, _write_pages(), WriteOutcome (+6 more)
 
 ### Community 60 - "Index Corpus Tests"
 Cohesion: 0.27
@@ -640,7 +647,7 @@ Nodes (5): Pages carry their own provenance. The header is what makes a page    
 
 ### Community 66 - "Credential Preflight Tests"
 Cohesion: 0.06
-Nodes (39): repo/map_command.py (map command runner), cmd_delete(), cmd_list(), cmd_pull(), Download/cache a supported model target (currently whisper/<size>)., List downloaded Whisper model directories and approximate disk usage., Delete one cached model directory (whisper/<size>)., Print module docstring usage text and exit. (+31 more)
+Nodes (35): repo/map_command.py (map command runner), cmd_delete(), cmd_list(), cmd_pull(), Download/cache a supported model target (currently whisper/<size>)., List downloaded Whisper model directories and approximate disk usage., Delete one cached model directory (whisper/<size>)., Print module docstring usage text and exit. (+27 more)
 
 ### Community 68 - "EXECUTION.md Rendering"
 Cohesion: 0.20
@@ -655,8 +662,8 @@ Cohesion: 0.11
 Nodes (19): 2brain configuration (`.env`), 2brain — repository intelligence for AI coding sessions, A typical session, start to finish, AI target selection and injections, Architecture layer (`2brain arch`), Commands, File objectives, Generated artifacts (repo-local only) (+11 more)
 
 ### Community 71 - "Progress Reporting"
-Cohesion: 0.09
-Nodes (19): Print and record what the wiki and module tiers did., _report_wiki(), PageCounts, PageState, Enum, How an existing page relates to the source it documents., How many pages ended in each state; printed as the end-of-run summary., The one-line summary. (+11 more)
+Cohesion: 0.23
+Nodes (6): format_duration(), Progress, Progress reporting for the long, LLM-backed layers.  A wiki or module run is a s, Render a duration the way a human reads a wait: 45s, 4m12s, 1h04m., Counts steps through a known-length job and estimates what is left.      The est, Record one completed step and print a progress line.
 
 ### Community 72 - "Workflow Parsing"
 Cohesion: 0.18
@@ -671,8 +678,8 @@ Cohesion: 0.25
 Nodes (10): capture(), in_repo(), output(), CompletedProcess, Thin wrappers over the `git` CLI, shared by every layer that asks git a question, Run `git <args>` in repo_path and return the finished process.      subprocess.r, Stripped stdout of `git <args>`, or None when git exits non-zero., True when repo_path is inside a git working tree. (+2 more)
 
 ### Community 75 - "Documentable File Selection"
-Cohesion: 0.18
-Nodes (15): _block(), _collect(), _fence(), _inline(), _is_plain(), _list(), Browser copies of the human-read Markdown files, so Mermaid diagrams actually dr, Turn pipe-table lines (header, rule, body) into an HTML table. (+7 more)
+Cohesion: 0.17
+Nodes (12): _block(), _collect(), _fence(), _is_plain(), _list(), Turn pipe-table lines (header, rule, body) into an HTML table., A list block as nested `<ul>`; nesting follows indentation, ordered or not., A fenced block: Mermaid gets a drawable block, anything else a plain `<pre>`. (+4 more)
 
 ### Community 76 - "Index Corpus Tests"
 Cohesion: 0.18
@@ -731,8 +738,8 @@ Cohesion: 0.29
 Nodes (3): Markdown puts a blank line after every heading, so splitting on blank     lines, A file below the floor is not dropped — it has nowhere to merge into., TestChunkingDoesNotStrandHeadings
 
 ### Community 97 - "Declaration Trust Tests"
-Cohesion: 0.16
-Nodes (6): _git_output(), Tests for repo.floorplan: the pin is checked before any third-party code runs., Make `git rev-parse HEAD` and `git status --porcelain` answer `head` and `status, TestCheckoutIsPinned, TestPin, TestPinnedScripts
+Cohesion: 0.47
+Nodes (3): _git_output(), Make `git rev-parse HEAD` and `git status --porcelain` answer `head` and `status, TestCheckoutIsPinned
 
 ### Community 98 - "Module Adjacency Tests"
 Cohesion: 0.29
@@ -743,8 +750,8 @@ Cohesion: 0.53
 Nodes (5): main(), _patch(), Path, Apply 2brain's build-time patch to the pinned graphifyy package.  Run by Dockerf, _site_packages()
 
 ### Community 101 - "Graph Data Loading"
-Cohesion: 0.12
-Nodes (23): edge_endpoints(), GraphNode, node_id(), node_path(), _parse_edge(), _parse_node(), Reading graphify's graph.json, shared by everything that needs the graph.  One r, A GraphNode from a raw node, or None when it has no id or path. (+15 more)
+Cohesion: 0.10
+Nodes (21): edge_endpoints(), node_id(), node_path(), _parse_edge(), parse_graph(), _parse_node(), Reading graphify's graph.json, shared by everything that needs the graph.  One r, A GraphNode from a raw node, or None when it has no id or path. (+13 more)
 
 ### Community 102 - "Check Results Rendering"
 Cohesion: 0.15
@@ -781,6 +788,10 @@ Nodes (4): Markdown bullets for one CI workflow and its run commands., The CI Wo
 ### Community 117 - "Target Selection Logic"
 Cohesion: 0.31
 Nodes (5): check_paths(), Every repo-looking path in any section but `## Relationships` must be a real rep, _notes(), A page whose `## Notes` section holds `text`., TestPaths
+
+### Community 120 - "CI Pipeline Config"
+Cohesion: 0.19
+Nodes (14): GraphNode, One graph node: a file, or a symbol inside one., _boundary_edges(), _community_of(), node_dict(), _primary(), The node that represents a group: the file node when there is one., (outgoing, incoming) edges crossing the group's border, grouped by relation. (+6 more)
 
 ### Community 122 - "LLM Refresh Detection"
 Cohesion: 0.17
@@ -827,8 +838,8 @@ Cohesion: 0.18
 Nodes (11): 6. Importance ranking: most-important-first, everywhere, Candidate scores (real top 15), Helper design — new `scripts/repo/graph_rank.py`, Implementation steps, Per-call-site changes, Recommendation: G2 (two-way PageRank), Risks, Root cause (+3 more)
 
 ### Community 337 - "UserError"
-Cohesion: 0.24
-Nodes (6): Exception, A failure to report to the user as a message, not a bug to trace.      Library c, UserError, If git ends up somewhere other than the pin, nothing may run., TestFetchPinned, TestReadState
+Cohesion: 0.17
+Nodes (10): Exception, A failure to report to the user as a message, not a bug to trace.      Library c, UserError, CompletedProcess, MonkeyPatch, If git ends up somewhere other than the pin, nothing may run., Replace subprocess.run with one returning `result`; return the recorded calls., TestFetchPinned (+2 more)
 
 ### Community 338 - "test_all_map_step.py"
 Cohesion: 0.24
@@ -839,40 +850,40 @@ Cohesion: 0.22
 Nodes (9): 1. The map — see the app as boxes, 2. The wiki page — what one file does, in plain words, 2brain after use — a quick look, 3. Module notes — the app, one folder at a time, 4. Architecture — how the parts talk, 5. The graph explorer — every function as a dot, 6. Ask from the terminal, Keeping it fresh (+1 more)
 
 ### Community 340 - "_link"
-Cohesion: 0.28
-Nodes (9): _href(), _link(), Match, `[[note|label]]` → link to the sibling module note, or just the label., `[text](url)`: web links stay, rendered `.md` targets become `.html`, others bec, The repo-relative page a relative `.md` link points to, if we render it., Relative URL from one browser copy to another., _resolve() (+1 more)
+Cohesion: 0.24
+Nodes (11): _href(), _inline(), _link(), Match, `[[note|label]]` → link to the sibling module note, or just the label., `[text](url)`: web links stay, rendered `.md` targets become `.html`, others bec, The repo-relative page a relative `.md` link points to, if we render it., Relative URL from one browser copy to another. (+3 more)
 
 ### Community 341 - "render_page"
-Cohesion: 0.22
-Nodes (7): _local_src(), Relative URL of the local Mermaid copy, from a page whose way back to the root i, Pure: the full HTML document around a rendered body., Repo-relative path of the browser copy of a repo-relative Markdown file., render_page(), view_path(), TestPage
+Cohesion: 0.20
+Nodes (6): Repo-relative path of the browser copy of a repo-relative Markdown file., view_path(), Path, Browser copies of Markdown: diagrams drawable, links rewired, nothing unsafe., TestPage, TestWriteViews
 
 ### Community 342 - "write_views"
-Cohesion: 0.28
-Nodes (9): _prune(), Path, Tab title for a page: its file name without folder or extension., Write the browser copy of every human-read page; return their repo-relative path, Delete browser copies whose Markdown source no longer exists., Repo-relative paths of the Markdown files worth a browser copy, sorted., source_pages(), _title() (+1 more)
+Cohesion: 0.20
+Nodes (14): _local_src(), _prune(), Path, Browser copies of the human-read Markdown files, so Mermaid diagrams actually dr, Relative URL of the local Mermaid copy, from a page whose way back to the root i, Pure: the full HTML document around a rendered body., Tab title for a page: its file name without folder or extension., Write the browser copy of every human-read page; return their repo-relative path (+6 more)
 
 ### Community 343 - "4. Scope: sensible defaults instead of a blank prompt"
 Cohesion: 0.25
 Nodes (8): 4. Scope: sensible defaults instead of a blank prompt, Behaviour changes, Default catalogue (start set), Implementation, Problem, Recommendation, Tests, The file it writes
 
 ### Community 344 - "load_model"
-Cohesion: 0.29
-Nodes (7): load_model(), Path, The typed graph from a graph.json file, or None when it is missing or unreadable, graph.json parsed as an object, or None when missing, corrupt, or not an object., read_graph_data(), _load_structure_graph(), The typed graph for a repo, or a UserError saying how to build it.
+Cohesion: 0.22
+Nodes (6): load_model(), Path, The typed graph from a graph.json file, or None when it is missing or unreadable, graph.json parsed as an object, or None when missing, corrupt, or not an object., read_graph_data(), TestParseGraph
 
 ### Community 345 - "._capture"
-Cohesion: 0.48
-Nodes (4): CompletedProcess, MonkeyPatch, Replace subprocess.run with one returning `result`; return the recorded calls., TestRunScript
+Cohesion: 0.15
+Nodes (14): _generate_overview(), _model_label(), PageResult, Render the page header. Deliberately not YAML — see split_frontmatter., The provider:model string stamped into a page's frontmatter., A generated page body, the target that answered, and how validation went., Ask the LLM for the top-level overview page; return its body and the target that, Rewrite a page's frontmatter in place; optionally swap its `# old` title for `# (+6 more)
 
 ### Community 347 - "5. LLM calls: retry, then move on with a log"
 Cohesion: 0.33
 Nodes (6): 5. LLM calls: retry, then move on with a log, Decisions (2026-11-14), Design, Problem, Tests, The log
 
 ### Community 348 - "preflight_credentials"
-Cohesion: 0.33
-Nodes (6): can_prompt(), decide_can_prompt(), preflight_credentials(), Pure rule: prompt only on a real terminal, and only when not told to stay quiet., True when this process may ask the user a question; see `decide_can_prompt`., Check `target`'s credential before a long run; offer the local fallback if it is
+Cohesion: 0.16
+Nodes (9): _existing_path(), KnownFiles, True when `path` is a repo file, or has no directory part and some repo file has, All problems with a generated page; empty when it is good.      A structurally b, The repo's file list as the wiki knows it, indexed once for every page check., Index `paths` (repo-relative, posix) by full path, basename and extension., validate_page(), TestTruncationMarker (+1 more)
 
 ### Community 350 - "test_html_view.py"
-Cohesion: 0.40
-Nodes (3): Path, Browser copies of Markdown: diagrams drawable, links rewired, nothing unsafe., TestWriteViews
+Cohesion: 0.17
+Nodes (12): is_prose(), llm_wiki_dir(), _prune_stale_pages(), Return the llm-wiki output directory for a repository., True when a file is its own documentation and needs no generated page.      Such, The line that ends a cut file; says what it is so a model does not read it as fi, The file's text, cut to `_MAX_FILE_CHARS` and ending in a self-explanatory marke, Delete wiki pages whose source file no longer exists; return removed paths. (+4 more)
 
 ### Community 351 - "7. Architecture layer (CodeBoarding) on a big repo"
 Cohesion: 0.50
@@ -882,22 +893,34 @@ Nodes (4): 7. Architecture layer (CodeBoarding) on a big repo, 7a. Leftover page
 Cohesion: 0.50
 Nodes (3): Shared test fixtures.  The suite deliberately covers only pure logic — how files, An empty repository directory for scope/cache round-trips., repo()
 
+### Community 353 - "check_structure"
+Cohesion: 0.36
+Nodes (3): check_structure(), Title, required sections, no preamble, no whole-page code fence., TestStructure
+
+### Community 355 - "TestStateLayerRefresh"
+Cohesion: 0.29
+Nodes (3): The graph baseline may only advance when graphify runs, or --check reports     a, A reindex or wiki run after arch must keep arch's timing — it feeds the next est, TestStateLayerRefresh
+
+### Community 356 - "find"
+Cohesion: 0.33
+Nodes (6): find(), _match_score(), A name without its file extension, case-folded: `asyncAction.ts` → `asyncaction`, Relevance of a node to the words: substring hits, doubled for an exact name matc, Nodes matching any word, best match first; `kind` keeps only that node kind., _stem()
+
 ## Knowledge Gaps
 - **433 isolated node(s):** `knowledge-hub`, `2brain.sh script`, `TTY_FLAGS`, `FILTERED`, `ARGS` (+428 more)
   These have ≤1 connection - possible missing edges or undocumented components.
-- **231 thin communities (<3 nodes) omitted from report** — run `2brain query /target-repo "..."` to explore isolated nodes.
+- **234 thin communities (<3 nodes) omitted from report** — run `2brain query /target-repo "..."` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `LlmTarget` connect `Vault Note Building` to `Module Tier Generation`, `Architecture Layer Generation`, `Wiki Generation Tests`, `LLM Wiki Page Generation`, `Layer Command Orchestration`, `CLI State Tests`, `Vault Note Generation`, `Architecture Layer Tests`, `Wiki Page Validation`, `Run State Management`, `Weak Model Detection`, `Validation Correction Tests`, `Command Dispatch & Target`, `Graph Data Parsing`, `LLM Provider Adapters`, `Progress Reporting`, `UserError`, `TestPreflightCredentials`, `preflight_credentials`, `TestArchRate`, `Target Selection Logic`?**
-  _High betweenness centrality (0.087) - this node is a cross-community bridge._
-- **Why does `UserError` connect `UserError` to `Floorplan Map Execution`, `Layer Command Orchestration`, `Graph Community Labeling`, `Vault Note Generation`, `Run State Management`, `Vault Note Building`, `Git Hook Installation`, `File Content Readers`, `Structure Command Execution`, `Command Dispatch & Target`, `Map Safety Tests`, `LLM Provider Adapters`, `Graph Query Tests`, `Graph Overview & Stats`, `Credential Preflight Tests`, `Path Finding Tests`, `load_model`, `._capture`, `TestPreflightCredentials`, `Graph Node Resolution Tests`, `Graph Show Command Tests`, `Declaration Trust Tests`, `Search Function Tests`, `Neighbor Expansion Tests`?**
-  _High betweenness centrality (0.052) - this node is a cross-community bridge._
-- **Why does `TestFind` connect `Search Function Tests` to `Graph Query Tests`, `UserError`, `Graph Overview & Stats`?**
+- **Why does `LlmTarget` connect `Vault Note Generation` to `Module Tier Generation`, `Architecture Layer Generation`, `Wiki Generation Tests`, `LLM Wiki Page Generation`, `Layer Command Orchestration`, `CLI State Tests`, `Architecture Layer Tests`, `Wiki Page Validation`, `Run State Management`, `Vault Note Building`, `Weak Model Detection`, `Validation Correction Tests`, `Command Dispatch & Target`, `Graph Data Parsing`, `LLM Provider Adapters`, `Graph Query Tests`, `UserError`, `._capture`, `TestPreflightCredentials`, `preflight_credentials`, `TestArchRate`, `check_structure`, `TestContextWindow`, `TestStateLayerRefresh`, `TestEstimatedDuration`, `Target Selection Logic`?**
+  _High betweenness centrality (0.094) - this node is a cross-community bridge._
+- **Why does `UserError` connect `UserError` to `Floorplan Map Execution`, `Layer Command Orchestration`, `Graph Community Labeling`, `Vault Note Generation`, `Run State Management`, `Git Hook Installation`, `File Content Readers`, `Structure Command Execution`, `Command Dispatch & Target`, `Map Safety Tests`, `LLM Provider Adapters`, `Graph Overview & Stats`, `Credential Preflight Tests`, `Path Finding Tests`, `load_model`, `TestPreflightCredentials`, `Graph Node Resolution Tests`, `Graph Show Command Tests`, `Declaration Trust Tests`, `Graph Data Loading`, `TestPin`, `TestPinnedScripts`, `Search Function Tests`, `Neighbor Expansion Tests`?**
+  _High betweenness centrality (0.049) - this node is a cross-community bridge._
+- **Why does `TestResolve` connect `Graph Node Resolution Tests` to `Graph Overview & Stats`, `UserError`, `Credential Preflight Tests`?**
   _High betweenness centrality (0.017) - this node is a cross-community bridge._
-- **Are the 64 inferred relationships involving `LlmTarget` (e.g. with `Generated` and `_SubtopicContext`) actually correct?**
-  _`LlmTarget` has 64 INFERRED edges - model-reasoned connections that need verification._
+- **Are the 68 inferred relationships involving `LlmTarget` (e.g. with `Generated` and `_SubtopicContext`) actually correct?**
+  _`LlmTarget` has 68 INFERRED edges - model-reasoned connections that need verification._
 - **Are the 54 inferred relationships involving `UserError` (e.g. with `_read_audio()` and `_read_pdf()`) actually correct?**
   _`UserError` has 54 INFERRED edges - model-reasoned connections that need verification._
 - **Are the 12 inferred relationships involving `Graph` (e.g. with `PathStep` and `Resolution`) actually correct?**

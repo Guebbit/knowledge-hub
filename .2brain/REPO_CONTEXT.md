@@ -19,11 +19,11 @@ _Canonical 2brain context source for AI editors._
 - **"How does X reach Y?" / "what depends on X?"** → `2brain structure <repo-path> path <fileA> <fileB>` or `show <file>` (JSON, from the dependency graph).
 - **Anything else, or you don't know which file** → `2brain query <repo-path> "question"`.
 
-Artifacts describe commit `bd5a926f29dcb1488291998f63620d27c7dba8f6`. Before relying on a wiki page, check its source: `git diff --quiet bd5a926f29dcb1488291998f63620d27c7dba8f6 -- <file>` (and `git status` for uncommitted edits). Changed → prefer the source for that file and say so. Unchanged → trust the page.
+Artifacts describe commit `b87b716bdf7ef7eb561120d05f0993aaee646cda`. Before relying on a wiki page, check its source: `git diff --quiet b87b716bdf7ef7eb561120d05f0993aaee646cda -- <file>` (and `git status` for uncommitted edits). Changed → prefer the source for that file and say so. Unchanged → trust the page.
 
 ## Most-used code
 Change these with care — widely depended on:
-- `LlmTarget` (118 edges)
+- `LlmTarget` (122 edges)
 - `UserError` (57 edges)
 - `FakeLlm` (40 edges)
 - `Graph` (33 edges)
@@ -56,7 +56,7 @@ Change these with care — widely depended on:
 ## Index Metadata
 - Provider: `claude-code`
 - Model: `claude-sonnet-5-5`
-- Index revision: `efd266b39f06414745a6f95337b770c4c573b1b8a76c6c6c06f7397cf397e9dc`
+- Index revision: `ff83d78d531d336e480df3974db6f140b9cef47cc5a35031196bf87960df263c`
 - Indexed chunks: `1236`
 - Memory entries: `0`
 
