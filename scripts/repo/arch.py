@@ -36,6 +36,7 @@ DESIGN (mirrors the wiki layer)
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -148,6 +149,32 @@ def _codeboarding_dir(repo_path: str) -> Path:
 def _has_baseline(repo_path: str) -> bool:
     cb_dir = _codeboarding_dir(repo_path)
     return (cb_dir / _BASELINE_FILENAME).is_file() and (cb_dir / _FINGERPRINT_FILENAME).is_file()
+
+
+def _vanished_files(repo_path: str) -> list[str]:
+    """Files the last arch run analysed that no longer exist — deleted or renamed since.
+
+    Why they force a full run: CodeBoarding's incremental mode drops them from
+    its component file lists but keeps the descriptions that name them, so the
+    pages would go on describing code that is gone.
+
+    fingerprint.json is CodeBoarding's own sidecar: `{"files": {repo-relative path: hash}}`
+    (see repo_utils/fingerprint_diff.py in the pinned package). A missing
+    "files" key means the pinned version changed its format — fail loudly.
+    """
+    fingerprint = _codeboarding_dir(repo_path) / _FINGERPRINT_FILENAME
+    analysed = json.loads(fingerprint.read_text(encoding="utf-8"))["files"]
+    repo = Path(repo_path)
+    return sorted(rel for rel in analysed if not (repo / rel).exists())
+
+
+def _announce_vanished(vanished: list[str]) -> None:
+    """Say why this run goes full instead of incremental, naming the first few files."""
+    shown = ", ".join(vanished[:3]) + (", …" if len(vanished) > 3 else "")
+    print(
+        f"Arch     : {len(vanished)} file(s) deleted or renamed since the last arch run ({shown})"
+        " — running a full analysis so no page keeps describing them"
+    )
 
 
 # First-run fallback when no prior rate is recorded yet: boilerplate's own
@@ -355,6 +382,11 @@ def _render_markdown(repo_path: str, env: dict[str, str]) -> None:
             f"codeboarding produced no {analysis} — cannot render Markdown "
             "(check the provider credential/model and language-server setup)"
         )
+    # render_docs only adds and overwrites pages, never deletes. A component that
+    # was renamed or dropped would leave its old page behind, and _mirror_pages
+    # would keep copying it. analysis.json holds the whole analysis, so start clean.
+    for page in _rendered_pages(repo_path):
+        page.unlink()
     cmd = [
         _codeboarding_python(), "-c", _RENDER_SCRIPT,
         str(analysis), str(cb_dir), Path(repo_path).name,
@@ -562,10 +594,23 @@ class ArchSummary:
     removed: list[str] = field(default_factory=list)
 
 
-def _plan_summary(incremental: bool, force_all: bool, file_count: int, prior_rate: float | None) -> ArchSummary:
+def _mode_reason(incremental: bool, force_all: bool, vanished: list[str]) -> str:
+    """Why the run picked its mode, for the plan line."""
+    if incremental:
+        return "baseline present"
+    if force_all:
+        return "--force-all"
+    if vanished:
+        return "files deleted or renamed"
+    return "no baseline yet"
+
+
+def _plan_summary(
+    incremental: bool, force_all: bool, vanished: list[str], file_count: int, prior_rate: float | None
+) -> ArchSummary:
     """Report which mode a real run would pick and why, without calling the LLM."""
     mode = "incremental" if incremental else "full"
-    reason = "baseline present" if incremental else ("--force-all" if force_all else "no baseline yet")
+    reason = _mode_reason(incremental, force_all, vanished)
     print(f"Arch     : would run codeboarding {mode} ({reason}) — no LLM calls made")
     estimate = _print_estimate(file_count, prior_rate)
     return ArchSummary(plan_only=True, mode=mode, file_count=file_count, estimated_seconds=estimate)
@@ -582,11 +627,16 @@ def generate(
     """Generate/update the architecture layer and return a summary.
 
     Uses CodeBoarding's incremental mode when a baseline exists (cheap), falling
-    back to a full analysis otherwise or when force_all is set. `prior_rate`
+    back to a full analysis otherwise, when force_all is set, or when files the
+    baseline analysed were deleted or renamed (see _vanished_files). `prior_rate`
     (seconds/file from the last recorded run, see repo/state.py's arch_rate) drives
     the up-front duration estimate; None falls back to a conservative default.
     """
     incremental = _has_baseline(repo_path) and not force_all
+    vanished = _vanished_files(repo_path) if incremental else []
+    if vanished:
+        _announce_vanished(vanished)
+        incremental = False
     file_count = _count_candidate_files(repo_path)
 
     # Same provider/credential gate the real run hits, so a plan never promises
@@ -594,7 +644,7 @@ def generate(
     _provider_credentials(target.provider)
 
     if plan_only:
-        return _plan_summary(incremental, force_all, file_count, prior_rate)
+        return _plan_summary(incremental, force_all, vanished, file_count, prior_rate)
 
     estimate = _print_estimate(file_count, prior_rate)
     start = time.monotonic()

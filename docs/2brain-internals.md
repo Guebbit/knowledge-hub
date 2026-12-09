@@ -177,13 +177,15 @@ After generation, the wiki pages are folded into the semantic index and referenc
 > Model selection for the wiki follows its own cascade: `--preset` > `REPO_PRESET_WIKI` > `REPO_PRESET_GRAPH` > default preset. Use a small/fast model for routine refreshes and a big model for `--force-all` rebuilds.
 
 ### 3c. `arch` — delegated, all-or-nothing incrementality
-The architecture layer's incrementality is CodeBoarding's, not 2brain's. The adapter (`scripts/repo/arch.py`) makes exactly one decision before handing over:
+The architecture layer's incrementality is CodeBoarding's, not 2brain's. The adapter (`scripts/repo/arch.py`) makes one decision before handing over — incremental or full:
 
 ```mermaid
 flowchart LR
-    S["2brain arch"] --> D{"analysis.json exists<br/>and no --force-all?"}
-    D -->|"yes"| I["codeboarding incremental<br/>cheap"]
+    S["2brain arch"] --> D{"baseline exists<br/>and no --force-all?"}
+    D -->|"yes"| V{"every analysed file<br/>still on disk?"}
     D -->|"no"| F["codeboarding full<br/>expensive, whole repo"]
+    V -->|"yes"| I["codeboarding incremental<br/>cheap"]
+    V -->|"no: deleted or renamed"| F
     I --> M["mirror pages into .2brain/arch/"]
     F --> M
     F -.->|"run dies partway"| X["nothing salvaged —<br/>next run is full again"]
@@ -194,8 +196,10 @@ flowchart LR
 - **The first successful run is the expensive one.** It is a full analysis of the whole repo. Every run after it is incremental and much cheaper, until you pass `--force-all` or delete `.codeboarding/`.
 - **A failed run is not resumable.** CodeBoarding writes `analysis.json` at the end of a run, not progressively. If a run dies — crashed CLI, killed container, unreachable model — nothing is salvaged and the *next* run starts a full analysis again from zero. There is no partial-progress file to resume from.
 - **`--force-all` does not delete the old pages up front.** It re-runs the full analysis, then `_mirror_pages` overwrites `.2brain/arch/` and prunes pages the new analysis no longer produces. So a failed `--force-all` leaves the previous pages intact.
+- **A deleted or renamed file forces a full run.** Incremental mode drops the file from its components' file lists but keeps the descriptions that name it, so pages would go on describing code that is gone. `_vanished_files` compares `fingerprint.json` (the files the last run analysed) with the disk. Measured on this repo: full ≈ 2.2 M tokens, incremental ≈ 1.3 M — so this only pays the difference on runs that need it.
+- **Rendering starts from an empty page set.** `render_docs` only adds and overwrites, never deletes; `_render_markdown` removes the old `.codeboarding/*.md` first, so a renamed or dropped component cannot leave an orphan page behind for `_mirror_pages` to keep copying.
 
-Unlike the wiki, the arch layer never consults git: it does not diff against the `.2brain-state.json` baseline and does not expand along the dependency graph. Deciding what changed is entirely CodeBoarding's `fingerprint.json` business.
+Unlike the wiki, the arch layer never consults git: it does not diff against the `.2brain-state.json` baseline and does not expand along the dependency graph. Deciding what changed is CodeBoarding's `fingerprint.json` business; 2brain only reads its file list to spot vanished files.
 
 `--plan` prints which mode *would* run (`baseline present` / `no baseline yet` / `--force-all`) and makes no LLM calls — the cheapest way to check whether you are about to pay for a full analysis.
 

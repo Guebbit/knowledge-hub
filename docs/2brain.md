@@ -378,7 +378,7 @@ Post-commit automation: `2brain hook` always adds a wiki refresh reminder to the
 
 **How it works:** it delegates to [CodeBoarding](https://github.com/CodeBoarding/CodeBoarding) (MIT) — static analysis (language servers) + LLM reasoning → Mermaid diagrams + component Markdown. 2brain runs it behind a thin adapter, then mirrors the rendered Markdown into `.2brain/arch/` so the pages fold into the semantic index (`2brain query` retrieves them) and are referenced from `REPO_CONTEXT.md`.
 
-**Incrementality:** CodeBoarding keeps a baseline in `<repo>/.codeboarding/` (`analysis.json` + `fingerprint.json`). When that baseline exists, `2brain arch` runs an incremental re-analysis of only the changed parts; otherwise (or with `--force-all`) it runs a full analysis. `--plan` reports which mode would run without any LLM calls.
+**Incrementality:** CodeBoarding keeps a baseline in `<repo>/.codeboarding/` (`analysis.json` + `fingerprint.json`). When that baseline exists, `2brain arch` runs an incremental re-analysis of only the changed parts; otherwise (or with `--force-all`, or when a file the baseline analysed was deleted or renamed) it runs a full analysis. `--plan` reports which mode would run without any LLM calls.
 
 **Model selection:** `--preset NAME` > `REPO_PRESET_ARCH` > `REPO_PRESET_WIKI` > `REPO_PRESET_GRAPH` > default preset. Point it at an **ollama**, **openai**, or **anthropic** preset — `claude-code` presets are not usable here because CodeBoarding has no CLI/subscription backend (2brain fails fast with guidance if you try). Provider selection is deterministic: the adapter runs CodeBoarding with an environment exposing only the selected provider's credentials, even if several API keys are present in the container.
 

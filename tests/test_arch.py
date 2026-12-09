@@ -8,11 +8,14 @@ usable baseline — see the comment above `_FINGERPRINT_FILENAME` in arch.py.
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from repo import arch
+from shared.providers import LlmTarget
 
 
 def _codeboarding_dir(repo: str) -> Path:
@@ -168,7 +171,50 @@ class TestPlanRejectsUnsupportedProviders:
     """A plan must fail on a provider the real run would reject, not promise a run."""
 
     def test_claude_code_is_rejected_in_plan_mode(self, tmp_path):
-        from shared.providers import LlmTarget
-
         with pytest.raises(ValueError, match="claude-code"):
             arch.generate(str(tmp_path), LlmTarget("claude-code", "claude-sonnet-5-5"), plan_only=True)
+
+
+def _write_baseline(repo: str, analysed: list[str]) -> None:
+    """A finished arch run: analysis.json plus a fingerprint listing `analysed`."""
+    cb_dir = _codeboarding_dir(repo)
+    (cb_dir / "analysis.json").write_text("{}", encoding="utf-8")
+    files = {rel: "0" * 16 for rel in analysed}
+    (cb_dir / "fingerprint.json").write_text(json.dumps({"files": files}), encoding="utf-8")
+
+
+class TestVanishedFilesForceFull:
+    """Incremental mode keeps descriptions naming deleted files, so a deletion must go full."""
+
+    def test_lists_baseline_files_missing_on_disk(self, repo):
+        (Path(repo) / "kept.py").write_text("", encoding="utf-8")
+        _write_baseline(repo, ["kept.py", "gone.py", "moved/old.py"])
+        assert arch._vanished_files(repo) == ["gone.py", "moved/old.py"]
+
+    def test_plan_goes_full_when_a_file_vanished(self, repo):
+        _write_baseline(repo, ["gone.py"])
+        summary = arch.generate(repo, LlmTarget("ollama", "qwen3:8b"), plan_only=True)
+        assert summary.mode == "full"
+
+    def test_plan_stays_incremental_when_nothing_vanished(self, repo):
+        (Path(repo) / "kept.py").write_text("", encoding="utf-8")
+        _write_baseline(repo, ["kept.py"])
+        summary = arch.generate(repo, LlmTarget("ollama", "qwen3:8b"), plan_only=True)
+        assert summary.mode == "incremental"
+
+
+class TestRenderStartsClean:
+    """render_docs never deletes, so a dropped component's old page must not survive a render."""
+
+    def test_old_pages_are_removed_before_rendering(self, repo, monkeypatch):
+        cb_dir = _codeboarding_dir(repo)
+        (cb_dir / "analysis.json").write_text("{}", encoding="utf-8")
+        (cb_dir / "Old_Component.md").write_text("stale", encoding="utf-8")
+
+        def fake_render(cmd, **_kwargs):
+            (cb_dir / "New_Component.md").write_text("fresh", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(arch.subprocess, "run", fake_render)
+        arch._render_markdown(repo, {})
+        assert [p.name for p in arch._rendered_pages(repo)] == ["New_Component.md"]
