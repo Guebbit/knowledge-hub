@@ -54,10 +54,10 @@ Change these with care — widely depended on:
 - 2brain Documentation Artifacts
 
 ## Index Metadata
-- Provider: `ollama`
-- Model: `qwen3.8:27b`
-- Index revision: `5f1b6169c3c0044aec8550e8ca990b1b501380b735c8efaf8a71ae778756852f`
-- Indexed chunks: `1372`
+- Provider: `claude-code`
+- Model: `claude-sonnet-5-5`
+- Index revision: `efd266b39f06414745a6f95337b770c4c573b1b8a76c6c6c06f7397cf397e9dc`
+- Indexed chunks: `1236`
 - Memory entries: `0`
 
 ## Query

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-09T10:23:27.555724+00:00",
+  "generated_at": "2026-12-09T11:15:11.189590+00:00",
   "head": "bd5a926f29dcb1488291998f63620d27c7dba8f6",
   "threshold": 5,
   "layers": {
@@ -15,18 +15,18 @@
     },
     "index": {
       "artifact": ".2brain/repo-index.json",
-      "revision": "5f1b6169c3c0044aec8550e8ca990b1b501380b735c8efaf8a71ae778756852f",
-      "chunk_count": 1372,
-      "artifact_count": 117,
-      "artifact_digest": "46a6f7470e8c3af40336618670e67f6de8d88c9c1a8d8796636c9affa02eb29e"
+      "revision": "efd266b39f06414745a6f95337b770c4c573b1b8a76c6c6c06f7397cf397e9dc",
+      "chunk_count": 1236,
+      "artifact_count": 107,
+      "artifact_digest": "977c9fb74dd904a288f11d3742158240cb425570ef3d0bcaf21e64c8dc98352f"
     },
     "context": {
       "artifact": ".2brain/REPO_CONTEXT.md",
       "injected": [],
       "ai_target": "claude",
-      "provider": "ollama",
-      "model": "qwen3.8:27b",
-      "mode": "arch"
+      "provider": "claude-code",
+      "model": "claude-sonnet-5-5",
+      "mode": "reindex"
     },
     "arch": {
       "file_count": 93,
