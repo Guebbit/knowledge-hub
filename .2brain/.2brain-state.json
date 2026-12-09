@@ -1,0 +1,38 @@
+{
+  "generated_at": "2026-12-09T10:23:27.555724+00:00",
+  "head": "bd5a926f29dcb1488291998f63620d27c7dba8f6",
+  "threshold": 5,
+  "layers": {
+    "execution": {
+      "artifact": ".2brain/EXECUTION.md"
+    },
+    "memory": {
+      "artifact": ".2brain/repo-memory.json",
+      "report": ".2brain/REPO_MEMORY.md",
+      "synced_entries": 0,
+      "count": 0,
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "index": {
+      "artifact": ".2brain/repo-index.json",
+      "revision": "5f1b6169c3c0044aec8550e8ca990b1b501380b735c8efaf8a71ae778756852f",
+      "chunk_count": 1372,
+      "artifact_count": 117,
+      "artifact_digest": "46a6f7470e8c3af40336618670e67f6de8d88c9c1a8d8796636c9affa02eb29e"
+    },
+    "context": {
+      "artifact": ".2brain/REPO_CONTEXT.md",
+      "injected": [],
+      "ai_target": "claude",
+      "provider": "ollama",
+      "model": "qwen3.8:27b",
+      "mode": "arch"
+    },
+    "arch": {
+      "file_count": 93,
+      "elapsed_seconds": 3534.0,
+      "seconds_per_file": 38.0,
+      "recorded_at": "2026-12-09T10:23:27.331268+00:00"
+    }
+  }
+}
