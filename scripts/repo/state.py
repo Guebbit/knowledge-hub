@@ -56,6 +56,10 @@ def write_state(repo_path: str, *, pipeline: dict[str, object], head: str | None
     question: the wiki and arch layers rebuild the index without touching the
     graph, so passing the prior head lets them refresh their own record without
     moving the baseline.
+
+    Layer records this run did not rebuild carry over from the previous state —
+    a wiki or reindex run after arch must not drop arch's timing, which feeds
+    the next arch estimate.
     """
     if not git.in_repo(repo_path):
         print("Stale    : skipped state write (not a git repository)")
@@ -66,11 +70,12 @@ def write_state(repo_path: str, *, pipeline: dict[str, object], head: str | None
         print("Stale    : skipped state write (cannot resolve HEAD)")
         return
 
+    previous = (load_state(repo_path) or {}).get("layers")
     state = {
         "generated_at": now_iso(),
         "head": head,
         "threshold": resolve_threshold(),
-        "layers": pipeline,
+        "layers": {**previous, **pipeline} if isinstance(previous, dict) else pipeline,
     }
     path = state_file(repo_path)
     path.parent.mkdir(parents=True, exist_ok=True)

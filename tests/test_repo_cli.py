@@ -81,6 +81,18 @@ class TestStateLayerRefresh:
         assert written["head"] == "0bafcf31", "the graph baseline must not move"
         assert written["layers"]["index"]["chunk_count"] == 585
 
+    def test_records_this_run_did_not_rebuild_carry_over(self, tmp_path, state_repo):
+        """A reindex or wiki run after arch must keep arch's timing — it feeds the next estimate."""
+        state = json.loads(state_repo.read_text())
+        state["layers"]["arch"] = {"seconds_per_file": 38.0}
+        state_repo.write_text(json.dumps(state))
+
+        repo_state.refresh_state_layers(str(tmp_path), pipeline={"index": {"chunk_count": 585}}, head="0bafcf31")
+
+        layers = json.loads(state_repo.read_text())["layers"]
+        assert layers["arch"] == {"seconds_per_file": 38.0}
+        assert layers["index"]["chunk_count"] == 585
+
     def test_empty_head_writes_nothing(self, tmp_path, monkeypatch):
         monkeypatch.setattr(git, "in_repo", lambda _: True)
 
